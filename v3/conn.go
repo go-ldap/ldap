@@ -62,7 +62,8 @@ const maxQueuedResponses = 256
 // processMessages, the single goroutine that dispatches the responses of every
 // request of the connection, must not wait for a request handler as long as
 // the handler keeps up: a handler that is slow, or that stopped reading (e.g. a
-// SearchAsync whose caller does not call Next), would otherwise block the whole
+// SearchAsync or ExtendedAsync whose caller does not call Next), would
+// otherwise block the whole
 // connection at its first unread response. The responses are therefore
 // appended to a per-request queue of at most maxQueuedResponses elements, and
 // a forwarder goroutine hands them, in order, to the handler through the
