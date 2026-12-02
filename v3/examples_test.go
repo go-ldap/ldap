@@ -212,6 +212,44 @@ func ExampleConn_PasswordModify_setNewPassword() {
 	}
 }
 
+func ExampleConn_Add() {
+	l, err := DialURL("ldaps://ldap.example.com:636")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer func() { _ = l.Close() }()
+
+	if err := l.Bind("cn=admin,dc=example,dc=com", os.Getenv("LDAP_PASSWORD")); err != nil {
+		log.Fatal(err)
+	}
+
+	request := NewAddRequest("cn=Jane Doe,ou=people,dc=example,dc=com", nil)
+	request.Attribute("objectClass", []string{"inetOrgPerson"})
+	request.Attribute("cn", []string{"Jane Doe"})
+	request.Attribute("sn", []string{"Doe"})
+	if err := l.Add(request); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func ExampleConn_Del() {
+	l, err := DialURL("ldaps://ldap.example.com:636")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer func() { _ = l.Close() }()
+
+	if err := l.Bind("cn=admin,dc=example,dc=com", os.Getenv("LDAP_PASSWORD")); err != nil {
+		log.Fatal(err)
+	}
+
+	// This example assumes the entry exists and has no children.
+	request := NewDelRequest("cn=Jane Doe,ou=people,dc=example,dc=com", nil)
+	if err := l.Del(request); err != nil {
+		log.Fatal(err)
+	}
+}
+
 func ExampleConn_Modify() {
 	l, err := DialURL("ldap://ldap.example.com:389")
 	if err != nil {
@@ -226,6 +264,25 @@ func ExampleConn_Modify() {
 
 	err = l.Modify(modify)
 	if err != nil {
+		log.Fatal(err)
+	}
+}
+
+func ExampleConn_Modify_addGroupMember() {
+	l, err := DialURL("ldaps://ldap.example.com:636")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer func() { _ = l.Close() }()
+
+	if err := l.Bind("cn=admin,dc=example,dc=com", os.Getenv("LDAP_PASSWORD")); err != nil {
+		log.Fatal(err)
+	}
+
+	// Add a member DN to an existing groupOfNames entry.
+	request := NewModifyRequest("cn=DistributionList,ou=groups,dc=example,dc=com", nil)
+	request.Add("member", []string{"cn=Jane Doe,ou=people,dc=example,dc=com"})
+	if err := l.Modify(request); err != nil {
 		log.Fatal(err)
 	}
 }
