@@ -253,3 +253,35 @@ func TestConn_UnauthenticatedBind(t *testing.T) {
 	assert.Error(t, err)
 	assert.Truef(t, IsErrorWithCode(err, LDAPResultUnwillingToPerform), "Expected LDAPResultUnwillingToPerform, got %v", err)
 }
+
+func TestDigestMD5BindRejectsSuccessWithoutChallenge(t *testing.T) {
+	// A server that answers the initial DIGEST-MD5 bind request with success
+	// never sent a digest-challenge, so no rspauth can have been verified.
+	ptc := newPacketTranslatorConn()
+	defer func() { _ = ptc.Close() }()
+	conn := NewConn(ptc, false)
+	conn.Start()
+	defer func() { _ = conn.Close() }()
+
+	go func() {
+		req, err := ptc.ReceiveRequest()
+		if err != nil {
+			return
+		}
+		msgID, err := packetInt64At(req, 0)
+		if err != nil {
+			return
+		}
+		envelope := ber.Encode(ber.ClassUniversal, ber.TypeConstructed, ber.TagSequence, nil, "")
+		envelope.AppendChild(ber.NewInteger(ber.ClassUniversal, ber.TypePrimitive, ber.TagInteger, msgID, "MessageID"))
+		response := ber.Encode(ber.ClassApplication, ber.TypeConstructed, ApplicationBindResponse, nil, "")
+		response.AppendChild(ber.NewInteger(ber.ClassUniversal, ber.TypePrimitive, ber.TagEnumerated, int64(LDAPResultSuccess), "Result Code"))
+		response.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, "", "Matched DN"))
+		response.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, "", "Diagnostic Message"))
+		envelope.AppendChild(response)
+		_ = ptc.SendResponse(envelope)
+	}()
+
+	err := conn.MD5Bind("ldap.example.com", "user", "secret")
+	assert.ErrorContains(t, err, "without a digest-challenge")
+}
