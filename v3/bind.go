@@ -325,7 +325,13 @@ func (l *Conn) DigestMD5Bind(digestMD5BindRequest *DigestMD5BindRequest) (*Diges
 	}
 
 	err = GetLDAPError(packet)
-	if err == nil && wantRspauth != "" {
+	if err == nil {
+		// A success that arrives before any digest-challenge was answered
+		// means the DIGEST-MD5 exchange never ran, so there is no rspauth to
+		// verify and the server has not authenticated itself.
+		if wantRspauth == "" {
+			return result, errors.New("digest-md5: bind succeeded without a digest-challenge, server has not authenticated itself")
+		}
 		err = verifyDigestMD5Rspauth(packet, wantRspauth)
 	}
 	return result, err
