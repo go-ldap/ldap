@@ -121,7 +121,12 @@ func stripLeadingAndTrailingSpaces(inVal string) string {
 //
 // decodeString is based on https://github.com/inteon/cert-manager/blob/ed280d28cd02b262c5db46054d88e70ab518299c/pkg/util/pki/internal/dn.go#L170
 func decodeString(str string) (string, error) {
-	s := []rune(stripLeadingAndTrailingSpaces(str))
+	str = stripLeadingAndTrailingSpaces(str)
+	// Nothing to unescape or reject: the input is already the result.
+	if !strings.ContainsAny(str, "\\\";<>\x00") && utf8.ValidString(str) {
+		return str, nil
+	}
+	s := []rune(str)
 
 	builder := strings.Builder{}
 	for i := 0; i < len(s); i++ {
@@ -342,7 +347,9 @@ func ParseDN(str string) (*DN, error) {
 	if err := attr.setValue(str[startPos:]); err != nil {
 		return dn, err
 	}
-	appendAttributesToRDN(true)
+	// Not appendAttributesToRDN: nothing follows, so skip allocating a fresh rdn and attr.
+	rdn.Attributes = append(rdn.Attributes, attr)
+	dn.RDNs = append(dn.RDNs, rdn)
 
 	return dn, nil
 }
