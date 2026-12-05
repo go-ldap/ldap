@@ -519,6 +519,7 @@ func TestDecodeString(t *testing.T) {
 		"foo-long.com":      "foo-long.com",
 		"foo-lon❤️\\,g.com": "foo-lon❤️,g.com",
 		"fo\\00o-long.com":  "fo\x00o-long.com",
+		"fo\xffo-long.com":  "fo\uFFFDo-long.com",
 	}
 
 	for encoded, decoded := range successTestcases {
