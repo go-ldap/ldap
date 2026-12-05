@@ -472,6 +472,15 @@ func BenchmarkParseSubject(b *testing.B) {
 	}
 }
 
+func BenchmarkParseDN(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := ParseDN("uid=user00001,ou=people,dc=example,dc=org"); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func TestMustKeepOrderInRawDerBytes(t *testing.T) {
 	subject := "cn=foo-long.com,ou=FooLong,ou=Barq,ou=Baz,ou=Dept.,o=Corp.,c=US"
 	rdnSeq, err := ParseDN(subject)
