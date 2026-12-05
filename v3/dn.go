@@ -347,7 +347,9 @@ func ParseDN(str string) (*DN, error) {
 	if err := attr.setValue(str[startPos:]); err != nil {
 		return dn, err
 	}
-	appendAttributesToRDN(true)
+	// Not appendAttributesToRDN: nothing follows, so skip allocating a fresh rdn and attr.
+	rdn.Attributes = append(rdn.Attributes, attr)
+	dn.RDNs = append(dn.RDNs, rdn)
 
 	return dn, nil
 }
