@@ -1,6 +1,7 @@
 package ldap
 
 import (
+	"bytes"
 	"errors"
 	"strings"
 	"testing"
@@ -248,4 +249,123 @@ func TestMalformedfIsLDAPError(t *testing.T) {
 	if !strings.Contains(err.Error(), "child index 5 out of range") {
 		t.Fatalf("unexpected message: %v", err)
 	}
+}
+
+func assertLDAPBool(t *testing.T, pkt *ber.Packet, want bool) {
+	t.Helper()
+	wantOctet := byte(0x00)
+	if want {
+		wantOctet = 0xff
+	}
+	if got := pkt.Data.Bytes(); !bytes.Equal(got, []byte{wantOctet}) {
+		t.Fatalf("BOOLEAN value octets = %x, want %x", got, []byte{wantOctet})
+	}
+	if v, ok := pkt.Value.(bool); !ok || v != want {
+		t.Fatalf("BOOLEAN Packet.Value = %T(%v), want bool(%v)", pkt.Value, pkt.Value, want)
+	}
+}
+
+// TestRFC4511BooleanEncoding verifies that LDAP BOOLEAN protocol elements encode
+// TRUE as 0xFF and FALSE as 0x00 per RFC 4511 section 5.1.
+func TestRFC4511BooleanEncoding(t *testing.T) {
+	t.Run("SearchRequest.TypesOnly", func(t *testing.T) {
+		for _, typesOnly := range []bool{true, false} {
+			env := ber.Encode(ber.ClassUniversal, ber.TypeConstructed, ber.TagSequence, nil, "LDAP Request")
+			req := NewSearchRequest("dc=example,dc=com", ScopeWholeSubtree, NeverDerefAliases, 0, 0, typesOnly, "(objectClass=*)", nil, nil)
+			if err := req.appendTo(env); err != nil {
+				t.Fatalf("appendTo: %v", err)
+			}
+			// SearchRequest children: baseObject(0), scope(1), derefAliases(2), sizeLimit(3), timeLimit(4), typesOnly(5)
+			assertLDAPBool(t, env.Children[0].Children[5], typesOnly)
+		}
+	})
+
+	t.Run("ModifyDNRequest.DeleteOldRDN", func(t *testing.T) {
+		for _, deleteOld := range []bool{true, false} {
+			env := ber.Encode(ber.ClassUniversal, ber.TypeConstructed, ber.TagSequence, nil, "LDAP Request")
+			req := NewModifyDNRequest("uid=a,dc=example,dc=com", "uid=b", deleteOld, "")
+			if err := req.appendTo(env); err != nil {
+				t.Fatalf("appendTo: %v", err)
+			}
+			// ModifyDNRequest children: entry(0), newrdn(1), deleteoldrdn(2)
+			assertLDAPBool(t, env.Children[0].Children[2], deleteOld)
+		}
+	})
+
+	t.Run("ExtensibleMatch.dnAttributes", func(t *testing.T) {
+		pkt, err := CompileFilter("(cn:dn:=foo)")
+		if err != nil {
+			t.Fatalf("CompileFilter: %v", err)
+		}
+		var found bool
+		for _, child := range pkt.Children {
+			if child.ClassType == ber.ClassContext && child.Tag == MatchingRuleAssertionDNAttributes {
+				found = true
+				assertLDAPBool(t, child, true)
+			}
+		}
+		if !found {
+			t.Fatal("dnAttributes child not found in compiled extensible match filter")
+		}
+
+		// When dnAttributes is FALSE (the default), the [4] element must be omitted.
+		pktDefault, err := CompileFilter("(cn:=foo)")
+		if err != nil {
+			t.Fatalf("CompileFilter default: %v", err)
+		}
+		for _, child := range pktDefault.Children {
+			if child.ClassType == ber.ClassContext && child.Tag == MatchingRuleAssertionDNAttributes {
+				t.Fatal("dnAttributes child must be omitted when false")
+			}
+		}
+	})
+
+	t.Run("ControlString.Criticality", func(t *testing.T) {
+		// Control children: controlType(0), criticality(1), controlValue(2)
+		pkt := NewControlString("1.2.3.4", true, "val").Encode()
+		assertLDAPBool(t, pkt.Children[1], true)
+	})
+
+	t.Run("ControlManageDsaIT.Criticality", func(t *testing.T) {
+		// Control children: controlType(0), criticality(1)
+		pkt := NewControlManageDsaIT(true).Encode()
+		assertLDAPBool(t, pkt.Children[1], true)
+	})
+
+	t.Run("ControlMicrosoftSDFlags.Criticality", func(t *testing.T) {
+		// Control children: controlType(0), criticality(1), controlValue(2)
+		pkt := (&ControlMicrosoftSDFlags{Criticality: true, ControlValue: 1}).Encode()
+		assertLDAPBool(t, pkt.Children[1], true)
+	})
+
+	t.Run("ControlServerSideSorting.Reverse", func(t *testing.T) {
+		pkt := NewControlServerSideSortingWithSortKeys([]*SortKey{
+			{AttributeType: "cn", Reverse: true},
+			{AttributeType: "sn", Reverse: false},
+		}).Encode()
+		// Control children: controlType(0), controlValue OCTET STRING(1) holding SortKeyList
+		sortKeyList, err := ber.DecodePacketErr(pkt.Children[1].Data.Bytes())
+		if err != nil {
+			t.Fatalf("DecodePacketErr: %v", err)
+		}
+		// SortKey[0] children: attributeType(0), reverseOrder [1] BOOLEAN(1)
+		rev := sortKeyList.Children[0].Children[1]
+		if got := rev.Data.Bytes(); !bytes.Equal(got, []byte{0xff}) {
+			t.Fatalf("reverseOrder value octets = %x, want ff", got)
+		}
+		// SortKey[1] omits reverseOrder when FALSE (DEFAULT FALSE).
+		if len(sortKeyList.Children[1].Children) != 1 {
+			t.Fatalf("expected reverseOrder omitted when false, got %d children", len(sortKeyList.Children[1].Children))
+		}
+	})
+
+	t.Run("ControlSyncRequest.CriticalityAndReloadHint", func(t *testing.T) {
+		for _, reloadHint := range []bool{true, false} {
+			pkt := NewControlSyncRequest(SyncRequestModeRefreshOnly, nil, reloadHint).Encode()
+			// Control children: controlType(0), criticality(1), controlValue(2)
+			assertLDAPBool(t, pkt.Children[1], true)
+			// syncRequestValue children: mode(0), reloadHint(1)
+			assertLDAPBool(t, pkt.Children[2].Children[0].Children[1], reloadHint)
+		}
+	})
 }
