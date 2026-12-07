@@ -171,13 +171,15 @@ func (r *searchResponse) start(ctx context.Context, searchRequest *SearchRequest
 					foundSearchSingleResultDone = true
 
 				case ApplicationSearchResultReference:
-					ref, err := packetStringAt(protocolOp, 0)
+					refs, err := decodeSearchResultReference(protocolOp)
 					if err != nil {
 						r.send(ctx, &SearchSingleResult{Error: err})
 						return
 					}
-					if !r.send(ctx, &SearchSingleResult{Referral: ref}) {
-						return
+					for _, ref := range refs {
+						if !r.send(ctx, &SearchSingleResult{Referral: ref}) {
+							return
+						}
 					}
 
 				case ApplicationIntermediateResponse:
