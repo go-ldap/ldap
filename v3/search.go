@@ -661,14 +661,32 @@ func (l *Conn) Search(searchRequest *SearchRequest) (*SearchResult, error) {
 				}
 			}
 			return result, nil
-		case 19:
-			ref, err := packetStringAt(protocolOp, 0)
+		case ApplicationSearchResultReference:
+			refs, err := decodeSearchResultReference(protocolOp)
 			if err != nil {
 				return result, err
 			}
-			result.Referrals = append(result.Referrals, ref)
+			result.Referrals = append(result.Referrals, refs...)
 		}
 	}
+}
+
+// decodeSearchResultReference extracts every URI from an RFC 4511 section 4.5.2/4.5.3
+// SearchResultReference ::= [APPLICATION 19] SEQUENCE SIZE (1..MAX) OF uri URI.
+func decodeSearchResultReference(protocolOp *ber.Packet) ([]string, error) {
+	children, err := packetChildCount(protocolOp, 1, -1, "search result reference")
+	if err != nil {
+		return nil, err
+	}
+	refs := make([]string, 0, len(children))
+	for i := range children {
+		ref, err := packetStringAt(protocolOp, i)
+		if err != nil {
+			return nil, err
+		}
+		refs = append(refs, ref)
+	}
+	return refs, nil
 }
 
 // SearchAsync performs a search request and returns all search results asynchronously.
