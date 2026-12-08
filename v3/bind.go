@@ -190,9 +190,8 @@ func (l *Conn) DigestMD5Bind(digestMD5BindRequest *DigestMD5BindRequest) (*Diges
 	if err != nil {
 		return nil, err
 	}
-	defer l.finishMessage(msgCtx)
 
-	packet, err := l.readPacket(msgCtx)
+	packet, err := l.readAndFinishBindPacket(msgCtx)
 	if err != nil {
 		return nil, err
 	}
@@ -207,33 +206,30 @@ func (l *Conn) DigestMD5Bind(digestMD5BindRequest *DigestMD5BindRequest) (*Diges
 	result := &DigestMD5BindResult{
 		Controls: make([]Control, 0),
 	}
-	var params map[string]string
-	_, hasControls, err := packetChildIfPresent(packet, 2)
+	controls, err := decodeBindControls(packet)
 	if err != nil {
 		return nil, err
 	}
-	if !hasControls {
-		challenge, perr := packetChild(packet, 1)
-		if perr == nil {
-			challengeChild, hasChallengeChild, cerr := packetChildIfPresent(challenge, 3)
+	result.Controls = controls
+
+	var params map[string]string
+	challenge, perr := packetChild(packet, 1)
+	if perr == nil {
+		child, perr := packetChild(challenge, 0)
+		if perr != nil || child.Tag != ber.TagEnumerated {
+			return result, GetLDAPError(packet)
+		}
+		code, perr := packetInt64(child)
+		if perr != nil {
+			return result, GetLDAPError(packet)
+		}
+		if code == LDAPResultSaslBindInProgress {
+			credsData, hasCreds, cerr := findServerSaslCreds(challenge)
 			if cerr != nil {
-				return result, GetLDAPError(packet)
+				return nil, cerr
 			}
-			if hasChallengeChild {
-				child, perr := packetChild(challenge, 0)
-				if perr != nil || child.Tag != ber.TagEnumerated {
-					return result, GetLDAPError(packet)
-				}
-				code, perr := packetInt64(child)
-				if perr != nil || code != 14 {
-					return result, GetLDAPError(packet)
-				}
-				child = challengeChild
-				if child.Tag != ber.TagObjectDescriptor || child.Data == nil {
-					return result, GetLDAPError(packet)
-				}
-				data, _ := io.ReadAll(child.Data)
-				params, err = parseParams(string(data))
+			if hasCreds {
+				params, err = parseParams(string(credsData))
 				if err != nil {
 					return result, fmt.Errorf("parsing digest-challenge: %s", err)
 				}
@@ -241,7 +237,10 @@ func (l *Conn) DigestMD5Bind(digestMD5BindRequest *DigestMD5BindRequest) (*Diges
 		}
 	}
 
-	var wantRspauth string
+	var (
+		wantRspauth     string
+		rspauthVerified bool
+	)
 	if len(params) > 0 {
 		resp, rspauth, err := computeResponse(
 			params,
@@ -265,61 +264,77 @@ func (l *Conn) DigestMD5Bind(digestMD5BindRequest *DigestMD5BindRequest) (*Diges
 		auth.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, resp, "Credentials"))
 		request.AppendChild(auth)
 		packet.AppendChild(request)
+		if len(digestMD5BindRequest.Controls) > 0 {
+			packet.AppendChild(encodeControls(digestMD5BindRequest.Controls))
+		}
 		msgCtx, err = l.sendMessage(packet)
 		if err != nil {
 			return nil, fmt.Errorf("send message: %s", err)
 		}
-		defer l.finishMessage(msgCtx)
-		packetResponse, ok := <-msgCtx.responses
-		if !ok {
-			return nil, NewError(ErrorNetwork, errors.New("ldap: response channel closed"))
-		}
-		packet, err = packetResponse.ReadPacket()
-		l.Debug.Printf("%d: got response %p", msgCtx.id, packet)
+		step2ID := msgCtx.id
+		packet, err = l.readAndFinishBindPacket(msgCtx)
+		l.Debug.Printf("%d: got response %p", step2ID, packet)
 		if err != nil {
 			return nil, fmt.Errorf("read packet: %s", err)
 		}
 
-		_, hasControls, err := packetChildIfPresent(packet, 2)
+		controls, err = decodeBindControls(packet)
 		if err != nil {
 			return nil, err
 		}
-		if !hasControls {
-			response, rerr := packetChild(packet, 1)
-			if rerr != nil {
-				return result, GetLDAPError(packet)
-			}
-			if response.ClassType == ber.ClassApplication && response.TagType == ber.TypeConstructed {
-				if _, rerr := packetChildCount(response, 3, -1, "bind response"); rerr == nil {
-					resultCodeChild, rerr := packetChild(response, 0)
+		if len(controls) > 0 {
+			result.Controls = controls
+		}
+
+		response, rerr := packetChild(packet, 1)
+		if rerr != nil {
+			return result, GetLDAPError(packet)
+		}
+		if response.ClassType == ber.ClassApplication && response.TagType == ber.TypeConstructed {
+			if _, rerr := packetChildCount(response, 3, -1, "bind response"); rerr == nil {
+				resultCodeChild, rerr := packetChild(response, 0)
+				if rerr != nil {
+					return result, GetLDAPError(packet)
+				}
+				if ber.Type(resultCodeChild.Tag) == ber.Type(ber.TagInteger) || ber.Type(resultCodeChild.Tag) == ber.Type(ber.TagEnumerated) {
+					resultCode, rerr := packetResultCode(resultCodeChild)
 					if rerr != nil {
 						return result, GetLDAPError(packet)
 					}
-					if ber.Type(resultCodeChild.Tag) == ber.Type(ber.TagInteger) || ber.Type(resultCodeChild.Tag) == ber.Type(ber.TagEnumerated) {
-						resultCode, rerr := packetResultCode(resultCodeChild)
-						if rerr != nil {
-							return result, GetLDAPError(packet)
+					if resultCode == LDAPResultSaslBindInProgress {
+						// Per RFC 2831 section 2.1.3 and section 4 (LDAP profile),
+						// DIGEST-MD5 has a single digest-challenge; a second
+						// saslBindInProgress (14) response after digest-response is
+						// specifically the server's response-auth message, followed
+						// by an empty client BindRequest and a final success (0)
+						// BindResponse with no serverSaslCreds. Verify rspauth on
+						// step 2 before sending step 3.
+						if err := verifyDigestMD5Rspauth(packet, wantRspauth); err != nil {
+							return result, err
 						}
-						if resultCode == 14 {
-							msgCtx, err := l.doRequest(digestMD5BindRequest)
-							if err != nil {
-								return nil, err
-							}
-							defer l.finishMessage(msgCtx)
-							packetResponse, ok := <-msgCtx.responses
-							if !ok {
-								return nil, NewError(ErrorNetwork, errors.New("ldap: response channel closed"))
-							}
-							packet, err = packetResponse.ReadPacket()
-							l.Debug.Printf("%d: got response %p", msgCtx.id, packet)
-							if err != nil {
-								return nil, fmt.Errorf("read packet: %s", err)
-							}
+						rspauthVerified = true
+
+						step3Ctx, err := l.doRequest(digestMD5BindRequest)
+						if err != nil {
+							return nil, err
+						}
+						step3ID := step3Ctx.id
+						packet, err = l.readAndFinishBindPacket(step3Ctx)
+						l.Debug.Printf("%d: got response %p", step3ID, packet)
+						if err != nil {
+							return nil, fmt.Errorf("read packet: %s", err)
+						}
+						controls, err = decodeBindControls(packet)
+						if err != nil {
+							return nil, err
+						}
+						if len(controls) > 0 {
+							result.Controls = controls
 						}
 					}
-				} else {
-					return result, GetLDAPError(packet)
 				}
+			} else {
+				return result, GetLDAPError(packet)
 			}
 		}
 	}
@@ -332,130 +347,327 @@ func (l *Conn) DigestMD5Bind(digestMD5BindRequest *DigestMD5BindRequest) (*Diges
 		if wantRspauth == "" {
 			return result, errors.New("digest-md5: bind succeeded without a digest-challenge, server has not authenticated itself")
 		}
-		err = verifyDigestMD5Rspauth(packet, wantRspauth)
+		if !rspauthVerified {
+			err = verifyDigestMD5Rspauth(packet, wantRspauth)
+		} else if protocolOp, perr := packetChild(packet, 1); perr == nil {
+			if creds, found, cerr := findServerSaslCreds(protocolOp); cerr != nil {
+				err = cerr
+			} else if found && len(creds) > 0 {
+				err = verifyDigestMD5Rspauth(packet, wantRspauth)
+			}
+		}
 	}
 	return result, err
 }
 
+func (l *Conn) readAndFinishBindPacket(msgCtx *messageContext) (*ber.Packet, error) {
+	defer l.finishMessage(msgCtx)
+	return l.readPacket(msgCtx)
+}
+
+func decodeBindControls(packet *ber.Packet) ([]Control, error) {
+	controls := make([]Control, 0)
+	ctrlPacket, ok, err := packetChildIfPresent(packet, 2)
+	if err != nil {
+		return nil, err
+	}
+	if ok {
+		for _, child := range ctrlPacket.Children {
+			decodedChild, decodeErr := DecodeControl(child)
+			if decodeErr != nil {
+				return nil, fmt.Errorf("failed to decode child control: %w", decodeErr)
+			}
+			controls = append(controls, decodedChild)
+		}
+	}
+	return controls, nil
+}
+
+const tagServerSaslCreds ber.Tag = 7
+
+// findServerSaslCreds locates the optional context-class [7] serverSaslCreds
+// member of BindResponse (RFC 4511 section 4.2.2 & section 5.1), regardless of
+// whether an optional [3] Referral precedes it, and rejects constructed or
+// duplicate [7] members.
+func findServerSaslCreds(protocolOp *ber.Packet) ([]byte, bool, error) {
+	var (
+		data  []byte
+		found bool
+	)
+	for _, child := range protocolOp.Children {
+		if child == nil || child.ClassType != ber.ClassContext || child.Tag != tagServerSaslCreds {
+			continue
+		}
+		if child.TagType != ber.TypePrimitive {
+			return nil, false, malformedf("constructed serverSaslCreds in bind response")
+		}
+		if found {
+			return nil, false, malformedf("duplicate serverSaslCreds in bind response")
+		}
+		b, err := packetData(child)
+		if err != nil {
+			return nil, false, err
+		}
+		data = b
+		found = true
+	}
+	return data, found, nil
+}
+
 // verifyDigestMD5Rspauth checks the response-auth value the server returns in
-// the serverSaslCreds field of the success bind response (RFC 2831 section
-// 2.1.3). This step is what makes DIGEST-MD5 mutually authenticating: the
-// resultCode alone would accept any server that claims success without
-// knowing the password.
+// the serverSaslCreds field of the bind response (RFC 2831 section 2.1.3).
+// This step is what makes DIGEST-MD5 mutually authenticating: the resultCode
+// alone would accept any server that claims success without knowing the
+// password.
 func verifyDigestMD5Rspauth(packet *ber.Packet, want string) error {
 	protocolOp, err := packetChild(packet, 1)
 	if err != nil {
 		return err
 	}
-	for _, child := range protocolOp.Children {
-		// serverSaslCreds is the context-class [7] member of BindResponse.
-		if child == nil || child.ClassType != ber.ClassContext || child.Tag != ber.TagObjectDescriptor {
-			continue
-		}
-		data, err := packetData(child)
-		if err != nil {
-			return err
-		}
-		params, err := parseParams(string(data))
-		if err != nil {
-			return fmt.Errorf("parsing rspauth: %s", err)
-		}
-		rspauth, ok := params["rspauth"]
-		if !ok {
-			break
-		}
-		if subtle.ConstantTimeCompare([]byte(rspauth), []byte(want)) != 1 {
-			return errors.New("digest-md5: rspauth mismatch, server has not authenticated itself")
-		}
-		return nil
+	data, found, err := findServerSaslCreds(protocolOp)
+	if err != nil {
+		return err
 	}
-	return errors.New("digest-md5: server did not send rspauth, server has not authenticated itself")
+	if !found {
+		return errors.New("digest-md5: server did not send rspauth, server has not authenticated itself")
+	}
+	params, err := parseParams(string(data))
+	if err != nil {
+		return fmt.Errorf("parsing rspauth: %s", err)
+	}
+	rspauth, ok := params["rspauth"]
+	if !ok {
+		return errors.New("digest-md5: server did not send rspauth, server has not authenticated itself")
+	}
+	if subtle.ConstantTimeCompare([]byte(rspauth), []byte(want)) != 1 {
+		return errors.New("digest-md5: rspauth mismatch, server has not authenticated itself")
+	}
+	return nil
+}
+
+func isDigestTokenChar(c byte) bool {
+	if c <= 0x20 || c >= 0x7f {
+		return false
+	}
+	switch c {
+	case '(', ')', '<', '>', '@', ',', ';', ':', '\\', '"', '/', '[', ']', '?', '=', '{', '}':
+		return false
+	}
+	return true
+}
+
+func isValidDigestToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !isDigestTokenChar(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func hasDigestControlChar(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] == 0x00 || s[i] == '\r' || s[i] == '\n' {
+			return true
+		}
+	}
+	return false
 }
 
 func parseParams(str string) (map[string]string, error) {
 	m := make(map[string]string)
-	var key, value string
-	var state int
-	var escaped bool
+	var (
+		key, value []byte
+		state      int
+		escaped    bool
+		keyDone    bool
+	)
+	commit := func() error {
+		k := string(key)
+		if _, exists := m[k]; exists {
+			// RFC 2831 section 2.1.1 permits multiple realm directives in a
+			// digest-challenge; all other directives must appear at most once.
+			if k != "realm" {
+				return fmt.Errorf("duplicate directive %q", k)
+			}
+			return nil
+		}
+		m[k] = string(value)
+		return nil
+	}
+
 	for i := 0; i <= len(str); i++ {
 		switch state {
-		case 0: // reading key
+		case 0: // before directive name (skipping optional linear whitespace)
 			if i == len(str) {
 				return nil, fmt.Errorf("syntax error on %d", i)
 			}
-			// The digest-challenge is an RFC 2068 #rule (RFC 2831 section 2.1.1),
-			// which permits optional linear whitespace around the comma directive
-			// separators. Directive names are tokens that never contain
-			// whitespace, so skip it here; otherwise a directive following
-			// "..., name" is keyed with a leading space and the lookups in
-			// computeResponse (realm, nonce, authzid) miss it.
 			if str[i] == ' ' || str[i] == '\t' {
 				continue
 			}
-			if str[i] != '=' {
-				key += string(str[i])
-				continue
+			if !isDigestTokenChar(str[i]) {
+				return nil, fmt.Errorf("syntax error on %d", i)
 			}
+			key = append(key[:0], str[i])
+			value = value[:0]
+			keyDone = false
 			state = 1
-		case 1: // reading value
-			if i == len(str) {
-				m[key] = value
-				break
-			}
-			// Linear whitespace outside a quoted string is not part of the
-			// value: an unquoted value is a token and a quoted value's content
-			// is read in the quoted state below. Skipping it lets a challenge
-			// using the whitespace the #rule allows (e.g. `nonce="n" , qop=auth`)
-			// parse the same as the unspaced form.
-			if str[i] == ' ' || str[i] == '\t' {
-				continue
-			}
-			switch str[i] {
-			case ',':
-				m[key] = value
-				state = 0
-				key = ""
-				value = ""
-			case '"':
-				if value != "" {
-					return nil, fmt.Errorf("syntax error on %d", i)
-				}
-				state = 2
-			default:
-				value += string(str[i])
-			}
-		case 2: // inside quotes
+		case 1: // reading directive name or LWS before '='
 			if i == len(str) {
 				return nil, fmt.Errorf("syntax error on %d", i)
 			}
 			switch {
+			case !keyDone && isDigestTokenChar(str[i]):
+				key = append(key, str[i])
+			case str[i] == ' ' || str[i] == '\t':
+				keyDone = true
+			case str[i] == '=':
+				for j := range key {
+					if key[j] >= 'A' && key[j] <= 'Z' {
+						key[j] += 'a' - 'A'
+					}
+				}
+				keyDone = false
+				state = 2
+			default:
+				return nil, fmt.Errorf("syntax error on %d", i)
+			}
+		case 2: // before directive value (skipping optional linear whitespace)
+			if i == len(str) {
+				return nil, fmt.Errorf("syntax error on %d", i)
+			}
+			if str[i] == ' ' || str[i] == '\t' {
+				continue
+			}
+			if str[i] == '"' {
+				value = value[:0]
+				state = 3
+				continue
+			}
+			if !isDigestTokenChar(str[i]) {
+				return nil, fmt.Errorf("syntax error on %d", i)
+			}
+			value = append(value[:0], str[i])
+			state = 4
+		case 3: // inside quoted-string
+			if i == len(str) {
+				return nil, fmt.Errorf("syntax error on %d", i)
+			}
+			if str[i] == 0x00 || str[i] == '\r' || str[i] == '\n' {
+				return nil, fmt.Errorf("control character on %d", i)
+			}
+			switch {
 			case escaped:
 				// RFC 2831 section 7.1 quoted-pair: a backslash escapes the
-				// following character, so the next byte is taken literally
-				// (this is how a server sends a literal " or \ in a realm or
-				// nonce).
-				value += string(str[i])
+				// following character, so the next byte is taken literally.
+				value = append(value, str[i])
 				escaped = false
 			case str[i] == '\\':
 				escaped = true
 			case str[i] == '"':
-				state = 1
+				state = 5
 			default:
-				value += string(str[i])
+				value = append(value, str[i])
 			}
+		case 4: // reading unquoted value
+			if i == len(str) {
+				if err := commit(); err != nil {
+					return nil, err
+				}
+				break
+			}
+			switch {
+			case str[i] == ',':
+				if err := commit(); err != nil {
+					return nil, err
+				}
+				key = key[:0]
+				value = value[:0]
+				state = 0
+			case str[i] == ' ' || str[i] == '\t':
+				state = 5
+			case !isDigestTokenChar(str[i]):
+				return nil, fmt.Errorf("syntax error on %d", i)
+			default:
+				value = append(value, str[i])
+			}
+		case 5: // after complete value (only optional LWS before ',' or EOF)
+			if i == len(str) {
+				if err := commit(); err != nil {
+					return nil, err
+				}
+				break
+			}
+			if str[i] == ' ' || str[i] == '\t' {
+				continue
+			}
+			if str[i] == ',' {
+				if err := commit(); err != nil {
+					return nil, err
+				}
+				key = key[:0]
+				value = value[:0]
+				state = 0
+				continue
+			}
+			return nil, fmt.Errorf("syntax error on %d", i)
 		}
 	}
 	return m, nil
 }
 
+func validateDigestChallenge(params map[string]string) error {
+	// RFC 2831 section 2.1.1: nonce is required and must be non-empty.
+	nonce := params["nonce"]
+	if nonce == "" {
+		return errors.New("digest-md5: challenge is missing a non-empty nonce")
+	}
+	if hasDigestControlChar(nonce) || hasDigestControlChar(params["realm"]) {
+		return errors.New("digest-md5: challenge contains invalid control character")
+	}
+	// RFC 2831 section 2.1.1: qop defaults to "auth" when omitted, and the
+	// client must fail if none of the server's qop-options are supported.
+	if qopOpt, ok := params["qop"]; ok {
+		offersAuth := false
+		for _, raw := range strings.Split(qopOpt, ",") {
+			tok := strings.Trim(raw, " \t")
+			if tok == "" || !isValidDigestToken(tok) {
+				return fmt.Errorf("digest-md5: malformed qop %q", qopOpt)
+			}
+			if strings.EqualFold(tok, "auth") {
+				offersAuth = true
+			}
+		}
+		if !offersAuth {
+			return fmt.Errorf("digest-md5: server qop %q does not offer auth", qopOpt)
+		}
+	}
+	if alg, ok := params["algorithm"]; ok && !strings.EqualFold(alg, "md5-sess") {
+		return fmt.Errorf("digest-md5: unsupported algorithm %q", alg)
+	}
+	if charset, ok := params["charset"]; ok && !strings.EqualFold(charset, "utf-8") {
+		return fmt.Errorf("digest-md5: unsupported charset %q", charset)
+	}
+	return nil
+}
+
 func computeResponse(params map[string]string, uri, username, password string) (string, string, error) {
-	nc := "00000001"
-	qop := "auth"
 	rb, err := randomBytes(16)
 	if err != nil {
 		return "", "", err
 	}
-	cnonce := hex.EncodeToString(rb)
+	return computeResponseWithCnonce(params, uri, username, password, hex.EncodeToString(rb))
+}
+
+func computeResponseWithCnonce(params map[string]string, uri, username, password, cnonce string) (string, string, error) {
+	if err := validateDigestChallenge(params); err != nil {
+		return "", "", err
+	}
+	nc := "00000001"
+	qop := "auth"
 	x := username + ":" + params["realm"] + ":" + password
 	y := md5Hash([]byte(x))
 
