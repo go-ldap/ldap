@@ -142,7 +142,7 @@ func ExampleDialSRV() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer l.Close()
+	defer func() { _ = l.Close() }()
 }
 
 // This example demonstrates how to find an Active Directory domain controller and connect using LDAPS
@@ -175,7 +175,7 @@ func ExampleResolveSRV_activeDirectory() {
 	if l == nil {
 		log.Fatal("no domain controllers available")
 	}
-	defer l.Close()
+	defer func() { _ = l.Close() }()
 }
 
 // This example demonstrates how to compare an attribute with a value

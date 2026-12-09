@@ -561,7 +561,7 @@ func localServer(t *testing.T, up bool) *net.SRV {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	if up {
-		t.Cleanup(func() { l.Close() })
+		t.Cleanup(func() { _ = l.Close() })
 	} else {
 		require.NoError(t, l.Close())
 	}
@@ -595,7 +595,7 @@ func TestDialServers(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			conn, err := dialServers("ldap", tt.servers)
 			require.NoError(t, err)
-			defer conn.Close()
+			defer func() { _ = conn.Close() }()
 			assert.Equal(t, int(tt.want.Port), conn.conn.RemoteAddr().(*net.TCPAddr).Port)
 		})
 	}
