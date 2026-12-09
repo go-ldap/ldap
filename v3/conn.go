@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -254,6 +255,44 @@ func parseLDAPURL(addr string) (*url.URL, error) {
 		return nil, fmt.Errorf("ldapi: invalid host %q: %w", host, err)
 	}
 	return &url.URL{Scheme: "ldapi", Host: decodedHost, Path: path}, nil
+}
+
+// DialSRV looks up the SRV records for service in domain and connects to the first available server.
+// The scheme must be "ldap" or "ldaps", and the service is usually "ldap".
+// SRV records can be spoofed, so use TLS and set ServerName to a name you trust.
+func DialSRV(scheme string, service string, domain string, opts ...DialOpt) (*Conn, error) {
+	if scheme != "ldap" && scheme != "ldaps" {
+		return nil, NewError(ErrorNetwork, fmt.Errorf("ldap: unsupported scheme %q for SRV discovery", scheme))
+	}
+
+	servers, err := ResolveSRV(service, domain, opts...)
+	if err != nil {
+		return nil, err
+	}
+
+	return dialServers(scheme, servers, opts...)
+}
+
+// dialServers connects to the first available server. The list must not be empty.
+func dialServers(scheme string, servers []*net.SRV, opts ...DialOpt) (*Conn, error) {
+	var errs []error
+	for _, server := range servers {
+		// RFC 2782: a target of "." means the service is not available. Trimming it would leave
+		// an empty host, which dials the local machine.
+		if server.Target == "." {
+			errs = append(errs, errors.New("ldap: service not available"))
+			continue
+		}
+
+		addr := net.JoinHostPort(strings.TrimSuffix(server.Target, "."), strconv.Itoa(int(server.Port)))
+		conn, err := DialURL(scheme+"://"+addr, opts...)
+		if err == nil {
+			return conn, nil
+		}
+		errs = append(errs, fmt.Errorf("%s: %w", addr, err))
+	}
+
+	return nil, NewError(ErrorNetwork, errors.Join(errs...))
 }
 
 // DialURL connects to the given ldap URL.
