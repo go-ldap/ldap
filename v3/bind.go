@@ -660,6 +660,18 @@ func (l *Conn) NTLMBindWithHash(domain, username, hash string) error {
 	return err
 }
 
+// ntlmNoChallengeError reports a reply to the NTLMSSP negotiate message from
+// which no NTLMSSP challenge could be read. The resultCode alone must not be
+// reported as a successful bind on that path: the client has not sent the
+// NTLMSSP authenticate message, so nothing has proved knowledge of the
+// password or hash. A server error in the reply is kept as-is.
+func ntlmNoChallengeError(packet *ber.Packet) error {
+	if err := GetLDAPError(packet); err != nil {
+		return err
+	}
+	return errors.New("ldap: bind response carried no NTLMSSP challenge, the authenticate message was never sent")
+}
+
 // NTLMChallengeBind performs the NTLMSSP bind operation defined in the given request
 func (l *Conn) NTLMChallengeBind(ntlmBindRequest *NTLMBindRequest) (*NTLMBindResult, error) {
 	if !ntlmBindRequest.AllowEmptyPassword && ntlmBindRequest.Password == "" && ntlmBindRequest.Hash == "" {
@@ -697,17 +709,17 @@ func (l *Conn) NTLMChallengeBind(ntlmBindRequest *NTLMBindRequest) (*NTLMBindRes
 		if perr == nil {
 			protocolOpChildren, cerr := packetChildCount(protocolOp, 3, -1, "bind response")
 			if cerr != nil {
-				return result, GetLDAPError(packet)
+				return result, ntlmNoChallengeError(packet)
 			}
 			if len(protocolOpChildren) == 3 {
 				child, perr := packetChild(protocolOp, 1)
 				if perr != nil {
-					return result, GetLDAPError(packet)
+					return result, ntlmNoChallengeError(packet)
 				}
 				ntlmsspChallenge = child.ByteValue
 				// Check to make sure we got the right message. It will always start with NTLMSSP
 				if len(ntlmsspChallenge) < 7 || !bytes.Equal(ntlmsspChallenge[:7], []byte("NTLMSSP")) {
-					return result, GetLDAPError(packet)
+					return result, ntlmNoChallengeError(packet)
 				}
 				l.Debug.Printf("%d: found ntlmssp challenge", msgCtx.id)
 			}
@@ -767,6 +779,8 @@ func (l *Conn) NTLMChallengeBind(ntlmBindRequest *NTLMBindRequest) (*NTLMBindRes
 			return nil, fmt.Errorf("read packet: %s", err)
 		}
 
+	} else {
+		return result, ntlmNoChallengeError(packet)
 	}
 
 	err = GetLDAPError(packet)
