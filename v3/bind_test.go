@@ -3,6 +3,7 @@ package ldap
 import (
 	"bytes"
 	"encoding/hex"
+	"errors"
 	"strings"
 	"testing"
 
@@ -284,4 +285,74 @@ func TestDigestMD5BindRejectsSuccessWithoutChallenge(t *testing.T) {
 
 	err := conn.MD5Bind("ldap.example.com", "user", "secret")
 	assert.ErrorContains(t, err, "without a digest-challenge")
+}
+
+// fakeGSSAPIClient is a GSSAPIClient whose context is never established:
+// every InitSecContextWithOptions call asks for another round trip, the way a
+// Kerberos client waits for the AP-REP that authenticates the server.
+type fakeGSSAPIClient struct {
+	initCalls int
+}
+
+func (c *fakeGSSAPIClient) InitSecContext(target string, token []byte) ([]byte, bool, error) {
+	return c.InitSecContextWithOptions(target, token, nil)
+}
+
+func (c *fakeGSSAPIClient) InitSecContextWithOptions(string, []byte, []int) ([]byte, bool, error) {
+	c.initCalls++
+	return []byte("ap-req"), true, nil
+}
+
+func (c *fakeGSSAPIClient) NegotiateSaslAuth([]byte, string) ([]byte, error) {
+	return nil, errors.New("NegotiateSaslAuth must not be called")
+}
+
+func (c *fakeGSSAPIClient) DeleteSecContext() error { return nil }
+
+func TestGSSAPIBindRejectsSuccessBeforeContextEstablished(t *testing.T) {
+	// A server that answers the AP-REQ with success instead of an AP-REP never
+	// authenticated itself. The bind must fail instead of starting over with
+	// a fresh AP-REQ for every success response.
+	ptc := newPacketTranslatorConn()
+	defer func() { _ = ptc.Close() }()
+	conn := NewConn(ptc, false)
+	conn.Start()
+	defer func() { _ = conn.Close() }()
+
+	const maxBinds = 5
+	binds := make(chan int, 1)
+	go func() {
+		n := 0
+		defer func() { binds <- n }()
+		for n < maxBinds {
+			req, err := ptc.ReceiveRequest()
+			if err != nil {
+				return
+			}
+			n++
+			msgID, err := packetInt64At(req, 0)
+			if err != nil {
+				return
+			}
+			envelope := ber.Encode(ber.ClassUniversal, ber.TypeConstructed, ber.TagSequence, nil, "")
+			envelope.AppendChild(ber.NewInteger(ber.ClassUniversal, ber.TypePrimitive, ber.TagInteger, msgID, "MessageID"))
+			response := ber.Encode(ber.ClassApplication, ber.TypeConstructed, ApplicationBindResponse, nil, "")
+			response.AppendChild(ber.NewInteger(ber.ClassUniversal, ber.TypePrimitive, ber.TagEnumerated, int64(LDAPResultSuccess), "Result Code"))
+			response.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, "", "Matched DN"))
+			response.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, "", "Diagnostic Message"))
+			envelope.AppendChild(response)
+			if err := ptc.SendResponse(envelope); err != nil {
+				return
+			}
+		}
+		// Stop answering: a client that keeps binding now blocks.
+		_ = ptc.Close()
+	}()
+
+	client := &fakeGSSAPIClient{}
+	err := conn.GSSAPIBind(client, "ldap/ldap.example.com", "")
+	assert.ErrorContains(t, err, "security context")
+	_ = ptc.Close()
+	assert.Equal(t, 1, <-binds, "expected a single bind request")
+	assert.Equal(t, 1, client.initCalls)
 }

@@ -876,6 +876,15 @@ func (l *Conn) GSSAPIBindRequestWithAPOptions(client GSSAPIClient, req *GSSAPIBi
 			return err
 		}
 
+		// saslBindTokenExchange returns a nil token only for a successful bind
+		// response. A success that arrives while the client still waits for
+		// a token (e.g. the Kerberos AP-REP) means the server has not
+		// authenticated itself; starting over with a fresh context would
+		// repeat the bind for as long as the server keeps answering success.
+		if needInit && recvToken == nil {
+			return errors.New("ldap: GSSAPI bind succeeded before the security context was established, server has not authenticated itself")
+		}
+
 		if !needInit && len(recvToken) == 0 {
 			break
 		}
