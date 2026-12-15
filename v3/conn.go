@@ -179,32 +179,35 @@ func (dc *DialContext) dial(u *url.URL) (net.Conn, error) {
 		return dc.dialer.Dial("unix", path)
 	}
 
-	host, port, err := net.SplitHostPort(u.Host)
-	if err != nil {
-		// we assume that error is due to missing port
-		host = u.Host
-		port = ""
-	}
-
 	switch u.Scheme {
 	case "cldap":
-		if port == "" {
-			port = DefaultLdapPort
-		}
-		return dc.dialer.Dial("udp", net.JoinHostPort(host, port))
+		return dc.dialer.Dial("udp", dialAddress(u, DefaultLdapPort))
 	case "ldap":
-		if port == "" {
-			port = DefaultLdapPort
-		}
-		return dc.dialer.Dial("tcp", net.JoinHostPort(host, port))
+		return dc.dialer.Dial("tcp", dialAddress(u, DefaultLdapPort))
 	case "ldaps":
-		if port == "" {
-			port = DefaultLdapsPort
-		}
-		return tls.DialWithDialer(dc.dialer, "tcp", net.JoinHostPort(host, port), dc.tlsConfig)
+		return tls.DialWithDialer(dc.dialer, "tcp", dialAddress(u, DefaultLdapsPort), dc.tlsConfig)
 	}
 
 	return nil, fmt.Errorf("unknown scheme '%s'", u.Scheme)
+}
+
+// dialAddress returns the host:port address to dial for u, using defaultPort
+// when u carries no port. A bracketed IPv6 literal without a port, such as
+// "[::1]", keeps its brackets in u.Host; they are stripped so that
+// net.JoinHostPort does not add a second pair ("[[::1]]:389").
+func dialAddress(u *url.URL, defaultPort string) string {
+	host, port, err := net.SplitHostPort(u.Host)
+	if err != nil {
+		// no port
+		host, port = u.Host, ""
+		if len(host) > 1 && host[0] == '[' && host[len(host)-1] == ']' {
+			host = host[1 : len(host)-1]
+		}
+	}
+	if port == "" {
+		port = defaultPort
+	}
+	return net.JoinHostPort(host, port)
 }
 
 // Dial connects to the given address on the given network using net.Dial
