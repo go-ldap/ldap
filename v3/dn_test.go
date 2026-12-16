@@ -276,6 +276,10 @@ func TestErrorDNParsing(t *testing.T) {
 
 		// U+0000 (NULL)
 		"cn=John\x00Doe,dc=com": "got unescaped NULL character",
+
+		// RFC 4514 section 3: an unescaped octet has to be part of a valid UTF-8
+		// sequence; arbitrary octets use the \XX hex form instead.
+		"cn=John\xffDoe,dc=com": "got invalid UTF-8 sequence",
 	}
 
 	for test, answer := range testcases {
@@ -528,7 +532,6 @@ func TestDecodeString(t *testing.T) {
 		"foo-long.com":      "foo-long.com",
 		"foo-lon❤️\\,g.com": "foo-lon❤️,g.com",
 		"fo\\00o-long.com":  "fo\x00o-long.com",
-		"fo\xffo-long.com":  "fo\uFFFDo-long.com",
 	}
 
 	for encoded, decoded := range successTestcases {
@@ -547,6 +550,7 @@ func TestDecodeString(t *testing.T) {
 		"fo\\UU️o-long.com": "failed to decode escaped character: encoding/hex: invalid byte: U+0055 'U'",
 		"fo\\0❤️o-long.com": "failed to decode escaped character: invalid byte: 0❤",
 		"fo\x00o-long.com":  "got unescaped NULL character",
+		"fo\xffo-long.com":  "got invalid UTF-8 sequence",
 	}
 
 	for encoded, expectedError := range errorTestcases {

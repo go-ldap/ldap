@@ -122,8 +122,16 @@ func stripLeadingAndTrailingSpaces(inVal string) string {
 // decodeString is based on https://github.com/inteon/cert-manager/blob/ed280d28cd02b262c5db46054d88e70ab518299c/pkg/util/pki/internal/dn.go#L170
 func decodeString(str string) (string, error) {
 	str = stripLeadingAndTrailingSpaces(str)
+	// RFC 4514 section 3: an octet that is not written as a \XX pair has to
+	// be part of a valid UTF-8 sequence. Reject anything else, because the
+	// rune conversion below replaces each invalid octet with U+FFFD: "cn=\xff"
+	// and "cn=\uFFFD" then decode to the same value, and DN.String() re-encodes
+	// both as cn=\ef\bf\bd, naming an entry that the input did not name.
+	if !utf8.ValidString(str) {
+		return "", errors.New("got invalid UTF-8 sequence")
+	}
 	// Nothing to unescape or reject: the input is already the result.
-	if !strings.ContainsAny(str, "\\\";<>\x00") && utf8.ValidString(str) {
+	if !strings.ContainsAny(str, "\\\";<>\x00") {
 		return str, nil
 	}
 	s := []rune(str)
