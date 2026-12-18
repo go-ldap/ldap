@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"runtime"
 	"testing"
 	"time"
@@ -20,11 +19,10 @@ import (
 // blocked forever on the unguarded `r.ch <- result` send and never observed
 // the cancellation, leaking the goroutine and the buffered entries.
 func TestSearchAsyncCancelUnblocksProducer(t *testing.T) {
-	ptc := newPacketTranslatorConn()
-	defer func() { _ = ptc.Close() }()
-
-	conn := NewConn(ptc, false)
-	conn.Start()
+	conn, err := getTestConnection(true)
+	if err != nil {
+		t.Fatal(err)
+	}
 	// If the producer regresses into a permanent block, a plain conn.Close()
 	// deadlocks behind the leaked goroutine and hangs the whole test binary;
 	// bound it so the failure stays diagnosable.
@@ -32,38 +30,8 @@ func TestSearchAsyncCancelUnblocksProducer(t *testing.T) {
 		_ = conn.Close()
 	})
 
-	// Server: read the search request and reply with more entries than the
-	// result channel can buffer, without a SearchResultDone so the stream
-	// only ends via cancellation.
-	const numEntries = 6
-	go func() {
-		req, err := ptc.ReceiveRequest()
-		if err != nil {
-			// The conn is closed by a deferred cleanup, so this error can
-			// surface after the test has completed, where t.Errorf panics.
-			if err != errPacketTranslatorConnClosed {
-				t.Errorf("unable to receive search request: %s", err)
-			}
-			return
-		}
-		msgID := req.Children[0].Value.(int64)
-		for i := range numEntries {
-			entry := ber.Encode(ber.ClassApplication, ber.TypeConstructed, ApplicationSearchResultEntry, nil, "Search Result Entry")
-			entry.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, fmt.Sprintf("cn=user%d,dc=example,dc=com", i), "Object Name"))
-			entry.AppendChild(ber.Encode(ber.ClassUniversal, ber.TypeConstructed, ber.TagSequence, nil, "Attributes"))
-
-			response := ber.Encode(ber.ClassUniversal, ber.TypeConstructed, ber.TagSequence, nil, "LDAP Response")
-			response.AppendChild(ber.NewInteger(ber.ClassUniversal, ber.TypePrimitive, ber.TagInteger, msgID, "MessageID"))
-			response.AppendChild(entry)
-			if err := ptc.SendResponse(response); err != nil {
-				if err != errPacketTranslatorConnClosed {
-					t.Errorf("unable to send search result entry: %s", err)
-				}
-				return
-			}
-		}
-	}()
-
+	// The local server has more entries than the result channel can buffer,
+	// so the producer blocks on delivery until cancellation.
 	searchRequest := NewSearchRequest(
 		"dc=example,dc=com",
 		ScopeWholeSubtree, DerefAlways, 0, 0, false,

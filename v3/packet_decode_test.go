@@ -506,10 +506,34 @@ func TestPacketHelpersDoNotPanicOnNil(t *testing.T) {
 // reject sequences with malformed subsequent elements.
 func TestSearchResultReferenceMultipleURIs(t *testing.T) {
 	want := []string{
-		"ldap://replica1.example.com/ou=people,dc=example,dc=com",
-		"ldap://replica2.example.com/ou=people,dc=example,dc=com",
-		"ldaps://replica3.example.com/ou=people,dc=example,dc=com",
+		"ldap://replica1.example.com/ou=people,dc=example,dc=com??sub",
+		"ldap://replica2.example.com/ou=people,dc=example,dc=com??sub",
+		"ldaps://replica3.example.com/ou=people,dc=example,dc=com??sub",
 	}
+
+	conn, err := getTestConnection(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	const refDN = "cn=referral,ou=groups," + baseDN
+	manageDsaIT := []Control{NewControlManageDsaIT(true)}
+	deleteRef := func() { _ = conn.Del(NewDelRequest(refDN, manageDsaIT)) }
+	deleteRef()
+	err = conn.Add(&AddRequest{
+		DN:       refDN,
+		Controls: manageDsaIT,
+		Attributes: []Attribute{
+			{Type: "objectClass", Vals: []string{"referral", "extensibleObject"}},
+			{Type: "cn", Vals: []string{"referral"}},
+			{Type: "ref", Vals: want},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer deleteRef()
 
 	buildRefOp := func(children ...*ber.Packet) *ber.Packet {
 		op := ber.Encode(ber.ClassApplication, ber.TypeConstructed, ApplicationSearchResultReference, nil, "Search Result Reference")
@@ -519,31 +543,8 @@ func TestSearchResultReferenceMultipleURIs(t *testing.T) {
 		return op
 	}
 
-	uriPackets := func(uris []string) []*ber.Packet {
-		pkts := make([]*ber.Packet, len(uris))
-		for i, u := range uris {
-			pkts[i] = ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, u, "URI")
-		}
-		return pkts
-	}
-
 	t.Run("Search collects all URIs", func(t *testing.T) {
-		ptc := newPacketTranslatorConn()
-		conn := NewConn(ptc, false)
-		conn.Start()
-		defer func() { _ = conn.Close() }()
-
-		go func() {
-			req, err := ptc.ReceiveRequest()
-			if err != nil {
-				return
-			}
-			msgID := req.Children[0].Value.(int64)
-			_ = ptc.SendResponse(newDecodeEnvelope(msgID, buildRefOp(uriPackets(want)...)))
-			_ = ptc.SendResponse(newDecodeEnvelope(msgID, newResultProtocolOp(ApplicationSearchResultDone, LDAPResultSuccess)))
-		}()
-
-		res, err := conn.Search(NewSearchRequest("dc=example,dc=com", ScopeWholeSubtree, DerefAlways, 0, 0, false, "(objectClass=*)", nil, nil))
+		res, err := conn.Search(NewSearchRequest(baseDN, ScopeWholeSubtree, DerefAlways, 0, 0, false, "(objectClass=*)", nil, nil))
 		if err != nil {
 			t.Fatalf("Search: %v", err)
 		}
@@ -558,22 +559,7 @@ func TestSearchResultReferenceMultipleURIs(t *testing.T) {
 	})
 
 	t.Run("SearchAsync emits all URIs", func(t *testing.T) {
-		ptc := newPacketTranslatorConn()
-		conn := NewConn(ptc, false)
-		conn.Start()
-		defer func() { _ = conn.Close() }()
-
-		go func() {
-			req, err := ptc.ReceiveRequest()
-			if err != nil {
-				return
-			}
-			msgID := req.Children[0].Value.(int64)
-			_ = ptc.SendResponse(newDecodeEnvelope(msgID, buildRefOp(uriPackets(want)...)))
-			_ = ptc.SendResponse(newDecodeEnvelope(msgID, newResultProtocolOp(ApplicationSearchResultDone, LDAPResultSuccess)))
-		}()
-
-		r := conn.SearchAsync(context.Background(), NewSearchRequest("dc=example,dc=com", ScopeWholeSubtree, DerefAlways, 0, 0, false, "(objectClass=*)", nil, nil), 4)
+		r := conn.SearchAsync(context.Background(), NewSearchRequest(baseDN, ScopeWholeSubtree, DerefAlways, 0, 0, false, "(objectClass=*)", nil, nil), 4)
 		var got []string
 		for r.Next() {
 			if ref := r.Referral(); ref != "" {

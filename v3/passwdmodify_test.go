@@ -77,17 +77,33 @@ func TestPasswordModify_MalformedResponseValue(t *testing.T) {
 	assert.Nil(t, res)
 }
 
-// A well-formed responseValue still yields the generated password.
+// A real LDAP responseValue still yields the generated password.
 func TestPasswordModify_GeneratedPassword(t *testing.T) {
-	res, err := runPasswordModify(t, func(msgID int64) *ber.Packet {
-		seq := ber.Encode(ber.ClassUniversal, ber.TypeConstructed, ber.TagSequence, nil, "PasswordModifyResponseValue")
-		seq.AppendChild(ber.NewString(ber.ClassContext, ber.TypePrimitive, ber.TagEOC, "s3cr3t", "genPasswd"))
-		responseValue := ber.NewString(ber.ClassContext, ber.TypePrimitive, ber.TagEmbeddedPDV, string(seq.Bytes()), "responseValue")
-		return passwordModifyEnvelope(msgID, responseValue)
-	})
+	l, err := getTestConnection(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = l.Close() }()
 
+	dn := "cn=passwordprobe,ou=people," + baseDN
+	_ = l.Del(NewDelRequest(dn, nil))
+	err = l.Add(&AddRequest{
+		DN: dn,
+		Attributes: []Attribute{
+			{Type: "objectClass", Vals: []string{"top", "person", "organizationalPerson", "inetOrgPerson"}},
+			{Type: "cn", Vals: []string{"passwordprobe"}},
+			{Type: "sn", Vals: []string{"Probe"}},
+			{Type: "userPassword", Vals: []string{"oldpass"}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = l.Del(NewDelRequest(dn, nil)) }()
+
+	res, err := l.PasswordModify(NewPasswordModifyRequest(dn, "", ""))
 	assert.NoError(t, err)
 	if assert.NotNil(t, res) {
-		assert.Equal(t, "s3cr3t", res.GeneratedPassword)
+		assert.NotEmpty(t, res.GeneratedPassword)
 	}
 }

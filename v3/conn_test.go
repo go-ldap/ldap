@@ -120,39 +120,49 @@ func TestInvalidStateSendResponseDeadlock(t *testing.T) {
 // TestFinishMessage tests that we do not enter deadlock when a goroutine makes
 // a request but does not handle all responses from the server.
 func TestFinishMessage(t *testing.T) {
-	ptc := newPacketTranslatorConn()
-	defer ptc.Close()
+	conn, err := getTestConnection(true)
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	conn := NewConn(ptc, false)
-	conn.Start()
+	searchRequest := NewSearchRequest(
+		baseDN,
+		ScopeWholeSubtree, DerefAlways, 0, 0, false,
+		"(objectClass=*)",
+		nil,
+		nil)
 
-	// Test sending 5 different requests in series. Ensure that we can
-	// get a response packet from the underlying connection and also
-	// ensure that we can gracefully ignore unhandled responses.
+	// A search returns several entries plus the done response; reading only the
+	// first and finishing the message leaves the rest unhandled.
+	sendAndAbandon := func() {
+		msgCtx, err := conn.doRequest(searchRequest)
+		if err != nil {
+			t.Errorf("unable to send request message: %s", err)
+			return
+		}
+		runWithTimeout(t, time.Second, func() {
+			if _, err := conn.readPacket(msgCtx); err != nil {
+				t.Errorf("unable to read response packet: %s", err)
+			}
+		})
+		runWithTimeout(t, time.Second, func() {
+			conn.finishMessage(msgCtx)
+		})
+	}
+
 	for i := 0; i < 5; i++ {
 		t.Logf("serial request %d", i)
-		// Create a message and make sure we can receive responses.
-		msgCtx := testSendRequest(t, ptc, conn)
-		testReceiveResponse(t, ptc, msgCtx)
-
-		// Send a few unhandled responses and finish the message.
-		testSendUnhandledResponsesAndFinish(t, ptc, conn, msgCtx, 5)
+		sendAndAbandon()
 		t.Logf("serial request %d done", i)
 	}
 
-	// Test sending 5 different requests in parallel.
 	var wg sync.WaitGroup
 	for i := 0; i < 5; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
 			t.Logf("parallel request %d", i)
-			// Create a message and make sure we can receive responses.
-			msgCtx := testSendRequest(t, ptc, conn)
-			testReceiveResponse(t, ptc, msgCtx)
-
-			// Send a few unhandled responses and finish the message.
-			testSendUnhandledResponsesAndFinish(t, ptc, conn, msgCtx, 5)
+			sendAndAbandon()
 			t.Logf("parallel request %d done", i)
 		}(i)
 	}
@@ -263,75 +273,6 @@ func TestNilConnection(t *testing.T) {
 	if err != ErrNilConnection {
 		t.Fatalf("expected error to be ErrNilConnection, got %v", err)
 	}
-}
-
-func testSendRequest(t *testing.T, ptc *packetTranslatorConn, conn *Conn) (msgCtx *messageContext) {
-	var msgID int64
-	runWithTimeout(t, time.Second, func() {
-		msgID = conn.nextMessageID()
-	})
-
-	requestPacket := ber.Encode(ber.ClassUniversal, ber.TypeConstructed, ber.TagSequence, nil, "LDAP Request")
-	requestPacket.AppendChild(ber.NewInteger(ber.ClassUniversal, ber.TypePrimitive, ber.TagInteger, msgID, "MessageID"))
-
-	var err error
-
-	runWithTimeout(t, time.Second, func() {
-		msgCtx, err = conn.sendMessage(requestPacket)
-		if err != nil {
-			t.Fatalf("unable to send request message: %s", err)
-		}
-	})
-
-	// We should now be able to get this request packet out from the other
-	// side.
-	runWithTimeout(t, time.Second, func() {
-		if _, err = ptc.ReceiveRequest(); err != nil {
-			t.Fatalf("unable to receive request packet: %s", err)
-		}
-	})
-
-	return msgCtx
-}
-
-func testReceiveResponse(t *testing.T, ptc *packetTranslatorConn, msgCtx *messageContext) {
-	// Send a mock response packet.
-	responsePacket := ber.Encode(ber.ClassUniversal, ber.TypeConstructed, ber.TagSequence, nil, "LDAP Response")
-	responsePacket.AppendChild(ber.NewInteger(ber.ClassUniversal, ber.TypePrimitive, ber.TagInteger, msgCtx.id, "MessageID"))
-
-	runWithTimeout(t, time.Second, func() {
-		if err := ptc.SendResponse(responsePacket); err != nil {
-			t.Fatalf("unable to send response packet: %s", err)
-		}
-	})
-
-	// We should be able to receive the packet from the connection.
-	runWithTimeout(t, time.Second, func() {
-		if _, ok := <-msgCtx.responses; !ok {
-			t.Fatal("response channel closed")
-		}
-	})
-}
-
-func testSendUnhandledResponsesAndFinish(t *testing.T, ptc *packetTranslatorConn, conn *Conn, msgCtx *messageContext, numResponses int) {
-	// Send a mock response packet.
-	responsePacket := ber.Encode(ber.ClassUniversal, ber.TypeConstructed, ber.TagSequence, nil, "LDAP Response")
-	responsePacket.AppendChild(ber.NewInteger(ber.ClassUniversal, ber.TypePrimitive, ber.TagInteger, msgCtx.id, "MessageID"))
-
-	// Send extra responses but do not attempt to receive them on the
-	// client side.
-	for i := 0; i < numResponses; i++ {
-		runWithTimeout(t, time.Second, func() {
-			if err := ptc.SendResponse(responsePacket); err != nil {
-				t.Fatalf("unable to send response packet: %s", err)
-			}
-		})
-	}
-
-	// Finally, attempt to finish this message.
-	runWithTimeout(t, time.Second, func() {
-		conn.finishMessage(msgCtx)
-	})
 }
 
 func runWithTimeout(t *testing.T, timeout time.Duration, f func()) {
