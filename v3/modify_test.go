@@ -93,15 +93,34 @@ func TestModifyWithResult_UnexpectedResponse(t *testing.T) {
 // A ModifyResponse is still decoded as before: success yields a result and a
 // non-success result code is returned as an LDAP error.
 func TestModifyWithResult_ModifyResponse(t *testing.T) {
-	res, err := runModifyWithResult(t, func(msgID int64) *ber.Packet {
-		return newDecodeEnvelope(msgID, newResultProtocolOp(ApplicationModifyResponse, int64(LDAPResultSuccess)))
-	})
+	l, err := getTestConnection(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = l.Close() }()
+
+	dn := "cn=DoeJo,ou=people," + baseDN
+	req := NewModifyRequest(dn, nil)
+	req.Replace("description", []string{"updated"})
+	defer func() {
+		cleanup := NewModifyRequest(dn, nil)
+		cleanup.Delete("description", nil)
+		_ = l.Modify(cleanup)
+	}()
+
+	res, err := l.ModifyWithResult(req)
 	assert.NoError(t, err)
 	assert.NotNil(t, res)
 
-	res, err = runModifyWithResult(t, func(msgID int64) *ber.Packet {
-		return newDecodeEnvelope(msgID, newResultProtocolOp(ApplicationModifyResponse, int64(LDAPResultInsufficientAccessRights)))
-	})
-	assert.True(t, IsErrorWithCode(err, LDAPResultInsufficientAccessRights))
+	anon, err := getTestConnection(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = anon.Close() }()
+
+	req = NewModifyRequest(dn, nil)
+	req.Replace("description", []string{"denied"})
+	res, err = anon.ModifyWithResult(req)
+	assert.True(t, IsErrorWithCode(err, LDAPResultStrongAuthRequired))
 	assert.NotNil(t, res)
 }
