@@ -6,7 +6,9 @@ import (
 	"crypto/x509"
 	"fmt"
 	"log"
+	"net"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -132,6 +134,48 @@ func ExampleConn_StartTLS() {
 	}
 
 	// Operations via l are now encrypted
+}
+
+// This example demonstrates how to find a server through RFC 2782
+func ExampleDialSRV() {
+	l, err := DialSRV("ldap", "ldap", "example.com")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer func() { _ = l.Close() }()
+}
+
+// This example demonstrates how to find an Active Directory domain controller and connect using LDAPS
+func ExampleResolveSRV_activeDirectory() {
+	domain := "example.com"
+
+	// Active Directory lists its domain controllers under dc._msdcs
+	servers, err := ResolveSRV("ldap", "dc._msdcs."+domain)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	var l *Conn
+	for _, server := range servers {
+		// SRV records can be spoofed, so only trust hosts inside the domain
+		host := strings.ToLower(strings.TrimSuffix(server.Target, "."))
+		if !strings.HasSuffix(host, "."+domain) {
+			continue
+		}
+
+		// The records contain the plaintext port, so use the LDAPS port instead.
+		// The certificate is verified against host.
+		l, err = DialURL("ldaps://"+host+":"+DefaultLdapsPort,
+			DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}))
+		if err == nil {
+			break
+		}
+		log.Printf("failed to connect to %s: %v", host, err)
+	}
+	if l == nil {
+		log.Fatal("no domain controllers available")
+	}
+	defer func() { _ = l.Close() }()
 }
 
 // This example demonstrates how to compare an attribute with a value

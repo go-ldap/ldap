@@ -8,11 +8,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
 
 	ber "github.com/go-asn1-ber/asn1-ber"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestUnresponsiveConnection(t *testing.T) {
@@ -550,4 +553,59 @@ func TestSendMessageMalformedPacketReturnsMalformedError(t *testing.T) {
 	if IsErrorWithCode(err, ErrorNetwork) {
 		t.Fatalf("outbound decode failure must not be reported as ErrorNetwork: %v", err)
 	}
+}
+
+// localServer returns a server that accepts connections for the test if up, or refuses them if not.
+func localServer(t *testing.T, up bool) *net.SRV {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	if up {
+		t.Cleanup(func() { _ = l.Close() })
+	} else {
+		require.NoError(t, l.Close())
+	}
+	// Targets from DNS end in a dot.
+	return &net.SRV{Target: "127.0.0.1.", Port: uint16(l.Addr().(*net.TCPAddr).Port)}
+}
+
+func TestDialSRVUnsupportedScheme(t *testing.T) {
+	for _, scheme := range []string{"", "gc", "ldapi", "cldap"} {
+		conn, err := DialSRV(scheme, "ldap", "example.com")
+		require.Nil(t, conn)
+		require.ErrorContains(t, err, "unsupported scheme")
+	}
+}
+
+func TestDialServers(t *testing.T) {
+	up1, up2 := localServer(t, true), localServer(t, true)
+	down1, down2 := localServer(t, false), localServer(t, false)
+	// The port is listening locally, so dialing an empty host would succeed.
+	unavailable := &net.SRV{Target: ".", Port: up1.Port}
+
+	tests := []struct {
+		name    string
+		servers []*net.SRV
+		want    *net.SRV
+	}{
+		{"uses the first server", []*net.SRV{up2, up1}, up2},
+		{"skips servers that are down", []*net.SRV{down1, down2, up1}, up1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			conn, err := dialServers("ldap", tt.servers)
+			require.NoError(t, err)
+			defer func() { _ = conn.Close() }()
+			assert.Equal(t, int(tt.want.Port), conn.conn.RemoteAddr().(*net.TCPAddr).Port)
+		})
+	}
+
+	t.Run("reports every failure", func(t *testing.T) {
+		conn, err := dialServers("ldap", []*net.SRV{down1, down2, unavailable})
+		require.Nil(t, conn)
+		assert.True(t, IsErrorWithCode(err, ErrorNetwork))
+		assert.ErrorContains(t, err, "127.0.0.1:"+strconv.Itoa(int(down1.Port)))
+		assert.ErrorContains(t, err, "127.0.0.1:"+strconv.Itoa(int(down2.Port)))
+		assert.ErrorContains(t, err, "service not available")
+	})
 }
