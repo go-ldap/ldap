@@ -285,3 +285,37 @@ func TestDigestMD5BindRejectsSuccessWithoutChallenge(t *testing.T) {
 	err := conn.MD5Bind("ldap.example.com", "user", "secret")
 	assert.ErrorContains(t, err, "without a digest-challenge")
 }
+
+func TestNTLMChallengeBindRejectsSuccessWithoutChallenge(t *testing.T) {
+	// The reply to the NTLMSSP negotiate message carries the NTLMSSP challenge
+	// in matchedDN. A reply without one means the NTLMSSP authenticate message
+	// was never built or sent, so the bind must not be reported as successful
+	// on the server's resultCode alone.
+	ptc := newPacketTranslatorConn()
+	defer func() { _ = ptc.Close() }()
+	conn := NewConn(ptc, false)
+	conn.Start()
+	defer func() { _ = conn.Close() }()
+
+	go func() {
+		req, err := ptc.ReceiveRequest()
+		if err != nil {
+			return
+		}
+		msgID, err := packetInt64At(req, 0)
+		if err != nil {
+			return
+		}
+		envelope := ber.Encode(ber.ClassUniversal, ber.TypeConstructed, ber.TagSequence, nil, "")
+		envelope.AppendChild(ber.NewInteger(ber.ClassUniversal, ber.TypePrimitive, ber.TagInteger, msgID, "MessageID"))
+		response := ber.Encode(ber.ClassApplication, ber.TypeConstructed, ApplicationBindResponse, nil, "")
+		response.AppendChild(ber.NewInteger(ber.ClassUniversal, ber.TypePrimitive, ber.TagEnumerated, int64(LDAPResultSuccess), "Result Code"))
+		response.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, "", "Matched DN"))
+		response.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, "", "Diagnostic Message"))
+		envelope.AppendChild(response)
+		_ = ptc.SendResponse(envelope)
+	}()
+
+	err := conn.NTLMBind("example.com", "user", "secret")
+	assert.ErrorContains(t, err, "no NTLMSSP challenge")
+}
