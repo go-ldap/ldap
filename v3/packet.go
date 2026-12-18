@@ -95,6 +95,10 @@ func packetString(p *ber.Packet) (string, error) {
 	return s, nil
 }
 
+// maxIntegerOctets is the largest number of contents octets go-asn1-ber can
+// decode an INTEGER or ENUMERATED from, since it holds the result in an int64.
+const maxIntegerOctets = 8
+
 // packetInt64 returns the int64 value of p, whose schema position fixed it as
 // an INTEGER or ENUMERATED.
 func packetInt64(p *ber.Packet) (int64, error) {
@@ -104,6 +108,18 @@ func packetInt64(p *ber.Packet) (int64, error) {
 	i, ok := p.Value.(int64)
 	if !ok {
 		return 0, malformedf("expected integer value, got %T", p.Value)
+	}
+	// go-asn1-ber decodes the value as `p.Value, _ = ParseInt64(content)`, and
+	// ParseInt64 returns 0 together with the error dropped there once the
+	// contents run past maxIntegerOctets. Contents also have to hold at least
+	// one octet (X.690 section 8.3.1), and an empty field decodes to 0 as well.
+	// Both are indistinguishable from a decoded zero, which for an LDAPResult
+	// resultCode reads as success, so reject the encoding here instead.
+	if p.Data == nil {
+		return 0, malformedf("integer value has no data buffer")
+	}
+	if n := p.Data.Len(); n == 0 || n > maxIntegerOctets {
+		return 0, malformedf("integer value has %d contents octets, want 1 to %d", n, maxIntegerOctets)
 	}
 	return i, nil
 }
