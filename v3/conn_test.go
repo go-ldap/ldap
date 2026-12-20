@@ -8,7 +8,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -435,6 +437,60 @@ func (c *packetTranslatorConn) SetReadDeadline(t time.Time) error {
 
 func (c *packetTranslatorConn) SetWriteDeadline(t time.Time) error {
 	return nil
+}
+
+func TestDialAddress(t *testing.T) {
+	tests := []struct {
+		url  string
+		want string
+	}{
+		{"ldap://ldap.example.com", "ldap.example.com:389"},
+		{"ldap://ldap.example.com:1389", "ldap.example.com:1389"},
+		{"ldaps://ldap.example.com", "ldap.example.com:636"},
+		{"ldap://127.0.0.1", "127.0.0.1:389"},
+		{"ldap://[::1]", "[::1]:389"},
+		{"ldaps://[::1]", "[::1]:636"},
+		{"ldap://[::1]:1389", "[::1]:1389"},
+		{"ldap://[::1]:", "[::1]:389"},
+		{"ldap://ldap.example.com:", "ldap.example.com:389"},
+		{"ldap://[fe80::1%25eth0]", "[fe80::1%eth0]:389"},
+	}
+	for _, tt := range tests {
+		u, err := parseLDAPURL(tt.url)
+		if err != nil {
+			t.Fatalf("parseLDAPURL(%q): %v", tt.url, err)
+		}
+		defaultPort := DefaultLdapPort
+		if u.Scheme == "ldaps" {
+			defaultPort = DefaultLdapsPort
+		}
+		if got := dialAddress(u, defaultPort); got != tt.want {
+			t.Errorf("dialAddress(%q) = %q, want %q", tt.url, got, tt.want)
+		}
+	}
+}
+
+func TestDialURLIPv6WithoutPort(t *testing.T) {
+	// A bracketed IPv6 literal without a port must be dialed on the default
+	// port; it used to be dialed as "[[::1]]:389".
+	var dialed string
+	dialer := &net.Dialer{
+		Timeout: time.Second,
+		Control: func(network, address string, _ syscall.RawConn) error {
+			dialed = address
+			return errors.New("stop before connecting")
+		},
+	}
+	_, err := DialURL("ldap://[::1]", DialWithDialer(dialer))
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if strings.Contains(err.Error(), "missing port") {
+		t.Fatalf("IPv6 literal was not dialed on the default port: %v", err)
+	}
+	if dialed != "" && dialed != "[::1]:389" {
+		t.Fatalf("dialed %q, want %q", dialed, "[::1]:389")
+	}
 }
 
 func TestParseLDAPURL(t *testing.T) {
