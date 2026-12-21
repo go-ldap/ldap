@@ -92,6 +92,13 @@ func (r *searchResponse) start(ctx context.Context, searchRequest *SearchRequest
 		}()
 
 		if r.conn.IsClosing() {
+			// Report it: returning here only closes the channel, so Next reports
+			// no entries and Err reports no error, which a caller cannot tell
+			// from a search that completed and matched nothing. Conn.Search
+			// surfaces the same condition through sendMessage.
+			r.send(ctx, &SearchSingleResult{
+				Error: NewError(ErrorNetwork, errors.New("ldap: connection closed")),
+			})
 			return
 		}
 
