@@ -26,6 +26,10 @@ func (l *Conn) Unbind() error {
 
 	msgCtx, err := l.doRequest(unbindRequest{})
 	if err != nil {
+		// Close also when the request could not be written.
+		if IsErrorWithCode(err, ErrorNetwork) {
+			_ = l.Close()
+		}
 		return err
 	}
 
