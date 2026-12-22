@@ -181,6 +181,64 @@ func TestEntry_Unmarshal(t *testing.T) {
 		assert.Equal(t, expect, result)
 	})
 
+	t.Run("dn tag typed destinations", func(t *testing.T) {
+		type namedString string
+		type dst struct {
+			DN       string      `ldap:"dn"`
+			Named    namedString `ldap:"dn"`
+			DNPtr    *string     `ldap:"dn"`
+			TypedDN  *DN         `ldap:"dn"`
+			DNs      []string    `ldap:"dn"`
+			TypedDNs []*DN       `ldap:"dn"`
+			CN       string      `ldap:"cn"`
+			Missing  string      `ldap:"missing"`
+		}
+		name := `cn=Amal\, Doe,dc=example`
+		entry := NewEntry(name, map[string][]string{"cn": {"Amal"}})
+		var got dst
+		assert.NoError(t, entry.Unmarshal(&got))
+		if assert.NotNil(t, got.TypedDN) {
+			assert.Equal(t, "Amal, Doe", got.TypedDN.RDNs[0].Attributes[0].Value)
+		}
+		assert.Equal(t, []*DN{got.TypedDN}, got.TypedDNs)
+		assert.Equal(t, name, got.DN)
+		assert.Equal(t, namedString(name), got.Named)
+		assert.Equal(t, &name, got.DNPtr)
+		assert.Equal(t, []string{name}, got.DNs)
+		assert.Equal(t, "Amal", got.CN)
+
+		empty := ""
+		var root dst
+		assert.NoError(t, NewEntry("", nil).Unmarshal(&root))
+		assert.Equal(t, []string{""}, root.DNs)
+		assert.Equal(t, &empty, root.DNPtr)
+		if assert.NotNil(t, root.TypedDN) {
+			assert.Empty(t, root.TypedDN.String())
+		}
+		assert.Equal(t, []*DN{root.TypedDN}, root.TypedDNs)
+
+		old := "old"
+		oldDN, err := ParseDN("cn=old,dc=example")
+		assert.NoError(t, err)
+		pre := dst{
+			DN: "old", DNPtr: &old, TypedDN: oldDN,
+			DNs: []string{"old"}, TypedDNs: []*DN{oldDN}, Missing: "keep",
+		}
+		assert.NoError(t, entry.Unmarshal(&pre))
+		assert.Equal(t, name, pre.DN)
+		assert.Equal(t, &name, pre.DNPtr)
+		assert.Equal(t, got.TypedDN, pre.TypedDN)
+		assert.Equal(t, []string{"old", name}, pre.DNs)
+		assert.Equal(t, []*DN{oldDN, got.TypedDN}, pre.TypedDNs)
+		assert.Equal(t, "old", old)
+		assert.Equal(t, "keep", pre.Missing)
+
+		var bad struct {
+			Flag bool `ldap:"dn"`
+		}
+		assert.ErrorContains(t, entry.Unmarshal(&bad), "expected field to be of type string")
+	})
+
 	t.Run("group struct be decoded", func(t *testing.T) {
 		entry := &Entry{
 			DN: "cn=DREAM_TEAM,ou=Groups,dc=go-ldap,dc=github,dc=com",
