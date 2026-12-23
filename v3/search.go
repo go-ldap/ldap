@@ -251,13 +251,15 @@ func (e *Entry) Unmarshal(i any) (err error) {
 		fieldTag, _ := readTag(ft)
 
 		// Fill the field with the distinguishedName if the tag key is `dn`
+		var values []string
 		if fieldTag == "dn" {
-			fv.SetString(e.DN)
+			values = []string{e.DN}
+		} else if values = e.GetAttributeValues(fieldTag); len(values) == 0 {
 			return nil
 		}
 
-		values := e.GetAttributeValues(fieldTag)
-		if len(values) == 0 {
+		if fv.Kind() == reflect.String {
+			fv.SetString(values[0])
 			return nil
 		}
 
@@ -266,8 +268,6 @@ func (e *Entry) Unmarshal(i any) (err error) {
 			for _, item := range values {
 				fv.Set(reflect.Append(fv, reflect.ValueOf(item)))
 			}
-		case string:
-			fv.SetString(values[0])
 		case *string:
 			fv.Set(reflect.ValueOf(&values[0]))
 		case []byte:
