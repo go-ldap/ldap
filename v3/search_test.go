@@ -382,3 +382,70 @@ func TestUnpackAttributesMalformed(t *testing.T) {
 		t.Fatalf("expected ErrMalformedPacket, got %v", err)
 	}
 }
+
+// RFC 2696 section 3: the client sends an empty cookie on the initial request of
+// a paged search. A SearchRequest that is passed to SearchWithPaging a second
+// time must therefore not carry the cookie of the previous search.
+func TestSearchWithPagingReusedRequest(t *testing.T) {
+	ptc := newPacketTranslatorConn()
+	defer func() { _ = ptc.Close() }()
+
+	conn := NewConn(ptc, false)
+	conn.Start()
+	defer func() { _ = conn.Close() }()
+
+	// Answers one search request with a paging control holding cookie and
+	// returns the cookie the client sent.
+	servePage := func(cookie string) (string, error) {
+		req, err := ptc.ReceiveRequest()
+		if err != nil {
+			return "", err
+		}
+		control, err := DecodeControl(req.Children[2].Children[0])
+		if err != nil {
+			return "", err
+		}
+
+		done := ber.Encode(ber.ClassApplication, ber.TypeConstructed, ApplicationSearchResultDone, nil, "Search Result Done")
+		done.AppendChild(ber.NewInteger(ber.ClassUniversal, ber.TypePrimitive, ber.TagEnumerated, uint64(LDAPResultSuccess), "resultCode"))
+		done.AppendChild(newTestString("")) // matchedDN
+		done.AppendChild(newTestString("")) // diagnosticMessage
+
+		paging := &ControlPaging{Cookie: []byte(cookie)}
+		response := newTestEnvelope(
+			newTestInt(req.Children[0].Value.(int64)),
+			done,
+			encodeControls([]Control{paging}),
+		)
+
+		return string(control.(*ControlPaging).Cookie), ptc.SendResponse(response)
+	}
+
+	searchRequest := NewSearchRequest("dc=example,dc=com", ScopeWholeSubtree, NeverDerefAliases,
+		0, 0, false, "(objectClass=*)", nil, nil)
+
+	runSearch := func(serverCookies ...string) []string {
+		result := make(chan error, 1)
+		go func() {
+			_, err := conn.SearchWithPaging(searchRequest, 1)
+			result <- err
+		}()
+
+		var sent []string
+		runWithTimeout(t, time.Second, func() {
+			for _, cookie := range serverCookies {
+				got, err := servePage(cookie)
+				if !assert.NoError(t, err) {
+					return
+				}
+				sent = append(sent, got)
+			}
+			assert.NoError(t, <-result)
+		})
+
+		return sent
+	}
+
+	assert.Equal(t, []string{"", "page2"}, runSearch("page2", ""))
+	assert.Equal(t, []string{"", "page2"}, runSearch("page2", ""))
+}

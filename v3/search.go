@@ -536,6 +536,8 @@ func (l *Conn) SearchWithPaging(searchRequest *SearchRequest, pagingSize uint32)
 		pagingControl = castControl
 	}
 
+	// The control stays in searchRequest, so its cookie is cleared once the last
+	// page is read: a new search with the same request must start without one.
 	searchResult := new(SearchResult)
 	for {
 		result, err := l.Search(searchRequest)
@@ -556,6 +558,7 @@ func (l *Conn) SearchWithPaging(searchRequest *SearchRequest, pagingSize uint32)
 		l.Debug.Printf("Looking for Paging Control...")
 		pagingResult := FindControl(result.Controls, ControlTypePaging)
 		if pagingResult == nil {
+			pagingControl.SetCookie(nil)
 			pagingControl = nil
 			l.Debug.Printf("Could not find paging control.  Breaking...")
 			break
@@ -563,6 +566,7 @@ func (l *Conn) SearchWithPaging(searchRequest *SearchRequest, pagingSize uint32)
 
 		cookie := pagingResult.(*ControlPaging).Cookie
 		if len(cookie) == 0 {
+			pagingControl.SetCookie(nil)
 			pagingControl = nil
 			l.Debug.Printf("Could not find cookie.  Breaking...")
 			break
