@@ -527,13 +527,20 @@ func foldString(s string) string {
 	return builder.String()
 }
 
-// foldRune is returns the smallest rune for all runes in the same fold set.
+// foldRune returns a canonical rune shared by all runes in r's simple
+// case-folding set. It walks the full SimpleFold cycle to find the smallest
+// rune and maps ASCII 'A'-'Z' to 'a'-'z' so that non-ASCII members of an
+// ASCII fold set (such as U+017F 'ſ' and U+212A 'K') match the ASCII fast path
+// in foldString.
 func foldRune(r rune) rune {
-	for {
-		r2 := unicode.SimpleFold(r)
-		if r2 <= r {
-			return r
+	min := r
+	for r2 := unicode.SimpleFold(r); r2 != r; r2 = unicode.SimpleFold(r2) {
+		if r2 < min {
+			min = r2
 		}
-		r = r2
 	}
+	if 'A' <= min && min <= 'Z' {
+		min += 'a' - 'A'
+	}
+	return min
 }
