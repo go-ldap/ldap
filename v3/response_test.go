@@ -81,7 +81,7 @@ func TestSearchAsyncCancelUnblocksProducer(t *testing.T) {
 // sending anything, so Next reported no entries and Err reported no error.
 func TestSearchAsyncReportsClosedConnection(t *testing.T) {
 	server, client := net.Pipe()
-	defer server.Close()
+	defer func() { _ = server.Close() }()
 
 	conn := NewConn(client, false)
 	conn.Start()
