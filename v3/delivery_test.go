@@ -240,3 +240,161 @@ func waitGoroutines(t *testing.T, limit int) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+func newQueuedPacket(i int) *PacketResponse {
+	return &PacketResponse{Packet: ber.NewInteger(ber.ClassUniversal, ber.TypePrimitive, ber.TagInteger, int64(i), "i")}
+}
+
+// receiveQueued reads one response delivered by the forwarder.
+func receiveQueued(t *testing.T, msgCtx *messageContext) *PacketResponse {
+	t.Helper()
+	select {
+	case packet, ok := <-msgCtx.responses:
+		if !ok {
+			t.Fatal("the responses channel was closed")
+		}
+		return packet
+	case <-time.After(5 * time.Second):
+		t.Fatal("no response was delivered")
+		return nil
+	}
+}
+
+// fillQueue queues responses until sendResponse would wait: the forwarder
+// holds one of them, ready to hand it over, and the queue holds the others.
+func fillQueue(t *testing.T, msgCtx *messageContext) int {
+	t.Helper()
+	sent := 0
+	for ; sent < maxQueuedResponses+1; sent++ {
+		msgCtx.sendResponse(newQueuedPacket(sent))
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		msgCtx.mu.Lock()
+		queued := len(msgCtx.queue)
+		msgCtx.mu.Unlock()
+		if queued == maxQueuedResponses {
+			return sent
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the queue holds %d responses, want %d", queued, maxQueuedResponses)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestMessageContextQueueIsBounded(t *testing.T) {
+	msgCtx := newMessageContext(1)
+	defer close(msgCtx.done)
+	sent := fillQueue(t, msgCtx)
+	queued := make(chan struct{})
+	go func() {
+		msgCtx.sendResponse(newQueuedPacket(sent))
+		close(queued)
+	}()
+	select {
+	case <-queued:
+		t.Fatal("sendResponse queued a response beyond the limit")
+	case <-time.After(200 * time.Millisecond):
+	}
+	for i := 0; i <= sent; i++ {
+		if got := receiveQueued(t, msgCtx).Packet.Value.(int64); got != int64(i) {
+			t.Fatalf("response %d delivered as %d", i, got)
+		}
+		if i == 0 {
+			select {
+			case <-queued:
+			case <-time.After(5 * time.Second):
+				t.Fatal("sendResponse still waits after the handler read a response")
+			}
+		}
+	}
+}
+
+func TestMessageContextSendResponseReturnsWhenHandlerFinishes(t *testing.T) {
+	msgCtx := newMessageContext(1)
+	sent := fillQueue(t, msgCtx)
+	queued := make(chan struct{})
+	go func() {
+		msgCtx.sendResponse(newQueuedPacket(sent))
+		close(queued)
+	}()
+	time.Sleep(100 * time.Millisecond)
+	close(msgCtx.done)
+	select {
+	case <-queued:
+	case <-time.After(5 * time.Second):
+		t.Fatal("sendResponse still waits after the handler finished")
+	}
+}
+
+func TestMessageContextSendLastResponseIgnoresTheLimit(t *testing.T) {
+	msgCtx := newMessageContext(1)
+	defer close(msgCtx.done)
+	sent := fillQueue(t, msgCtx)
+	last := make(chan struct{})
+	go func() {
+		msgCtx.sendLastResponse(&PacketResponse{Error: fmt.Errorf("closed")})
+		msgCtx.closeResponses()
+		close(last)
+	}()
+	select {
+	case <-last:
+	case <-time.After(5 * time.Second):
+		t.Fatal("sendLastResponse waited for room in the queue")
+	}
+	for i := 0; i < sent; i++ {
+		if got := receiveQueued(t, msgCtx).Packet.Value.(int64); got != int64(i) {
+			t.Fatalf("response %d delivered as %d", i, got)
+		}
+	}
+	if packet := receiveQueued(t, msgCtx); packet.Error == nil {
+		t.Fatal("the last response is not the error")
+	}
+	select {
+	case _, ok := <-msgCtx.responses:
+		if ok {
+			t.Fatal("a response was delivered after the last one")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the responses channel was not closed")
+	}
+}
+
+func TestSearchAsyncSlowConsumerGetsTheTimeoutError(t *testing.T) {
+	conn, ptc := startDeliveryConn(t)
+	conn.SetTimeout(200 * time.Millisecond)
+	const count = 3 * maxQueuedResponses
+	go func() {
+		request, err := ptc.ReceiveRequest()
+		if err != nil {
+			return
+		}
+		msgID, err := packetInt64At(request, 0)
+		if err != nil {
+			return
+		}
+		for i := 0; i < count; i++ {
+			if ptc.SendResponse(newSearchResultEntryPacket(msgID, fmt.Sprintf("cn=%d,dc=example,dc=com", i))) != nil {
+				return
+			}
+		}
+	}()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r := conn.SearchAsync(ctx, testSearchRequest(), 1)
+	time.Sleep(500 * time.Millisecond)
+	received := 0
+	for searchNextWithTimeout(t, r) {
+		if want := fmt.Sprintf("cn=%d,dc=example,dc=com", received); r.Entry().DN != want {
+			t.Fatalf("entry %d: %s, want %s", received, r.Entry().DN, want)
+		}
+		received++
+	}
+	if received == count {
+		t.Fatal("the search received every entry, but it should have timed out")
+	}
+	if err := r.Err(); err == nil {
+		t.Fatalf("the search ended without error after %d of %d entries", received, count)
+	}
+}

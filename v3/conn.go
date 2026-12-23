@@ -52,15 +52,24 @@ func (pr *PacketResponse) ReadPacket() (*ber.Packet, error) {
 	return pr.Packet, pr.Error
 }
 
+// maxQueuedResponses is the number of responses of one request that can wait
+// in its queue for the request handler. When the queue is full, the next
+// response waits until the handler reads one or finishes.
+const maxQueuedResponses = 256
+
 // messageContext delivers the responses of one request to its handler.
 //
 // processMessages, the single goroutine that dispatches the responses of every
-// request of the connection, must never wait for a request handler: a handler
-// that is slow, or that stopped reading (e.g. a SearchAsync or ExtendedAsync
-// whose caller does not call Next), would otherwise block the whole
-// connection. The responses are therefore appended to a per-request queue,
-// which never blocks, and a forwarder goroutine hands them, in order, to the
-// handler through the responses channel.
+// request of the connection, must not wait for a request handler as long as
+// the handler keeps up: a handler that is slow, or that stopped reading (e.g. a
+// SearchAsync whose caller does not call Next), would otherwise block the whole
+// connection at its first unread response. The responses are therefore
+// appended to a per-request queue of at most maxQueuedResponses elements, and
+// a forwarder goroutine hands them, in order, to the handler through the
+// responses channel. Only when the queue of a request is full does
+// processMessages wait, until the handler reads or finishes: a stalled handler
+// blocks the connection only once its queue is full, and no response is
+// dropped.
 type messageContext struct {
 	id int64
 	// close(done) should only be called from finishMessage()
@@ -74,6 +83,7 @@ type messageContext struct {
 	queue  []*PacketResponse
 	closed bool
 	wake   chan struct{} // 1 slot: signals the forwarder
+	space  chan struct{} // 1 slot: signals sendResponse that the queue has room
 }
 
 // newMessageContext returns a messageContext and starts its forwarder.
@@ -83,21 +93,56 @@ func newMessageContext(id int64) *messageContext {
 		done:      make(chan struct{}),
 		responses: make(chan *PacketResponse),
 		wake:      make(chan struct{}, 1),
+		space:     make(chan struct{}, 1),
 	}
 	go msgCtx.forward()
 	return msgCtx
 }
 
-func (msgCtx *messageContext) signal() {
+func notify(signal chan struct{}) {
 	select {
-	case msgCtx.wake <- struct{}{}:
+	case signal <- struct{}{}:
 	default:
 	}
 }
 
-// sendResponse queues a response for the request handler. It never blocks.
-// It should only be called within the processMessages() loop.
+// sendResponse queues a response for the request handler. When the queue is
+// full it waits until the handler reads a response or finishes; it never
+// drops a response that the handler can still read. It should only be called
+// within the processMessages() loop.
 func (msgCtx *messageContext) sendResponse(packet *PacketResponse) {
+	for {
+		select {
+		case <-msgCtx.done:
+			return // the request handler will not read it
+		default:
+		}
+		msgCtx.mu.Lock()
+		if msgCtx.closed {
+			msgCtx.mu.Unlock()
+			return
+		}
+		if len(msgCtx.queue) < maxQueuedResponses {
+			msgCtx.queue = append(msgCtx.queue, packet)
+			msgCtx.mu.Unlock()
+			notify(msgCtx.wake)
+			return
+		}
+		msgCtx.mu.Unlock()
+		select {
+		case <-msgCtx.space:
+		case <-msgCtx.done:
+			return
+		}
+	}
+}
+
+// sendLastResponse queues the last response of a request, right before
+// closeResponses, without waiting for room in the queue: the error that ends
+// a request (connection closed, write failure, timeout) must neither block
+// processMessages nor be lost. It exceeds maxQueuedResponses by at most one
+// element. It should only be called within the processMessages() loop.
+func (msgCtx *messageContext) sendLastResponse(packet *PacketResponse) {
 	select {
 	case <-msgCtx.done:
 		return // the request handler will not read it
@@ -108,7 +153,7 @@ func (msgCtx *messageContext) sendResponse(packet *PacketResponse) {
 		msgCtx.queue = append(msgCtx.queue, packet)
 	}
 	msgCtx.mu.Unlock()
-	msgCtx.signal()
+	notify(msgCtx.wake)
 }
 
 // closeResponses marks the end of the responses: the responses channel is
@@ -118,11 +163,13 @@ func (msgCtx *messageContext) closeResponses() {
 	msgCtx.mu.Lock()
 	msgCtx.closed = true
 	msgCtx.mu.Unlock()
-	msgCtx.signal()
+	notify(msgCtx.wake)
 }
 
 // forward hands the queued responses to the request handler, in order. It
-// stops, dropping what is left, as soon as the handler is done.
+// closes the responses channel after the last one once closeResponses has
+// been called, and it stops, dropping what is left, as soon as the handler is
+// done.
 func (msgCtx *messageContext) forward() {
 	defer close(msgCtx.responses)
 	for {
@@ -135,6 +182,7 @@ func (msgCtx *messageContext) forward() {
 				msgCtx.queue = nil // release the backing array
 			}
 			msgCtx.mu.Unlock()
+			notify(msgCtx.space)
 			select {
 			case msgCtx.responses <- packet:
 			case <-msgCtx.done:
@@ -619,7 +667,7 @@ func (l *Conn) processMessages() {
 			// If we are closing due to an error, inform anyone who
 			// is waiting about the error.
 			if l.IsClosing() && l.closeErr.Load() != nil {
-				msgCtx.sendResponse(&PacketResponse{Error: l.closeErr.Load().(error)})
+				msgCtx.sendLastResponse(&PacketResponse{Error: l.closeErr.Load().(error)})
 			}
 			l.Debug.Printf("Closing channel for MessageID %d", messageID)
 			msgCtx.closeResponses()
@@ -647,7 +695,7 @@ func (l *Conn) processMessages() {
 				_, err := l.conn.Write(buf)
 				if err != nil {
 					l.Debug.Printf("Error Sending Message: %s", err.Error())
-					message.Context.sendResponse(&PacketResponse{Error: fmt.Errorf("unable to send request: %s", err)})
+					message.Context.sendLastResponse(&PacketResponse{Error: fmt.Errorf("unable to send request: %s", err)})
 					message.Context.closeResponses()
 					break
 				}
@@ -693,7 +741,7 @@ func (l *Conn) processMessages() {
 				// All reads will return immediately
 				if msgCtx, ok := l.messageContexts[message.MessageID]; ok {
 					l.Debug.Printf("Receiving message timeout for %d", message.MessageID)
-					msgCtx.sendResponse(&PacketResponse{message.Packet, NewError(ErrorNetwork, errors.New("ldap: connection timed out"))})
+					msgCtx.sendLastResponse(&PacketResponse{message.Packet, NewError(ErrorNetwork, errors.New("ldap: connection timed out"))})
 					delete(l.messageContexts, message.MessageID)
 					msgCtx.closeResponses()
 				}
