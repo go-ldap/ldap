@@ -369,3 +369,46 @@ func TestRFC4511BooleanEncoding(t *testing.T) {
 		}
 	})
 }
+
+// TestPacketInt64RejectsUndecodableContents covers an INTEGER or ENUMERATED
+// whose contents go-asn1-ber cannot decode. ber.ParseInt64 reports contents
+// longer than eight octets, and empty contents, as 0 with the error dropped, so
+// a resultCode encoded either way used to read as success(0).
+func TestPacketInt64RejectsUndecodableContents(t *testing.T) {
+	// LDAPMessage { messageID 1, BindResponse { resultCode, "", "" } }, built
+	// from the wire bytes up so the resultCode encoding can be malformed.
+	envelope := func(resultCode []byte) []byte {
+		op := append([]byte{0x0a, byte(len(resultCode))}, resultCode...)
+		op = append(op, 0x04, 0x00, 0x04, 0x00)
+		msg := append([]byte{0x02, 0x01, 0x01, 0x61, byte(len(op))}, op...)
+		return append([]byte{0x30, byte(len(msg))}, msg...)
+	}
+
+	for _, tc := range []struct {
+		name       string
+		resultCode []byte
+	}{
+		// invalidCredentials(49) behind eight redundant leading zero octets.
+		{"nine octets", append(make([]byte, 8), 0x31)},
+		{"no octets", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			packet, err := ber.DecodePacketErr(envelope(tc.resultCode))
+			if err != nil {
+				t.Fatalf("DecodePacketErr: %v", err)
+			}
+			if err := GetLDAPError(packet); !IsErrorWithCode(err, ErrorNetwork) {
+				t.Fatalf("GetLDAPError: expected ErrorNetwork, got %v", err)
+			}
+		})
+	}
+
+	// The same resultCode in its conforming one-octet form still decodes.
+	packet, err := ber.DecodePacketErr(envelope([]byte{0x31}))
+	if err != nil {
+		t.Fatalf("DecodePacketErr: %v", err)
+	}
+	if err := GetLDAPError(packet); !IsErrorWithCode(err, LDAPResultInvalidCredentials) {
+		t.Fatalf("GetLDAPError: expected invalidCredentials, got %v", err)
+	}
+}
