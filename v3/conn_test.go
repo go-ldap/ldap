@@ -266,6 +266,119 @@ func TestUnbindCloseDeadlock(t *testing.T) {
 	}
 }
 
+// startBlockedWrite returns a connection on which a request is blocked in
+// Write: the server has read only its first byte. The channel receives the
+// result of the request.
+func startBlockedWrite(t *testing.T, conn *Conn, server net.Conn) (firstByte []byte, result chan error) {
+	t.Helper()
+	result = make(chan error, 1)
+	go func() {
+		_, err := conn.Extended(NewExtendedRequest("1.2.3", nil))
+		result <- err
+	}()
+	firstByte = make([]byte, 1)
+	if _, err := io.ReadFull(server, firstByte); err != nil {
+		t.Fatalf("unable to read request: %s", err)
+	}
+	return firstByte, result
+}
+
+// TestBlockedWriteDoesNotBlockResponses tests a server that writes all the
+// responses to one request before it reads the next one. The responses must be
+// read while the next request is blocked in Write, otherwise both sides wait
+// for each other.
+func TestBlockedWriteDoesNotBlockResponses(t *testing.T) {
+	server, client := net.Pipe()
+	defer func() { _ = server.Close() }()
+	conn := NewConn(client, false)
+	conn.Start()
+
+	const entries = 50 // more than chanMessage holds
+	searched := make(chan error, 1)
+	go func() {
+		result, err := conn.Search(NewSearchRequest("", ScopeWholeSubtree, NeverDerefAliases, 0, 0, false, "(objectClass=*)", nil, nil))
+		if err == nil && len(result.Entries) != entries {
+			err = errors.New("missing search entries")
+		}
+		searched <- err
+	}()
+	searchRequest, err := ber.ReadPacket(server)
+	if err != nil {
+		t.Fatalf("unable to read search request: %s", err)
+	}
+	firstByte, extended := startBlockedWrite(t, conn, server)
+
+	go func() {
+		send := func(request *ber.Packet, op *ber.Packet) {
+			id, _ := packetInt64At(request, 0)
+			_, _ = server.Write(newDecodeEnvelope(id, op).Bytes())
+		}
+		for i := 0; i < entries; i++ {
+			entry := ber.Encode(ber.ClassApplication, ber.TypeConstructed, ApplicationSearchResultEntry, nil, "")
+			entry.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, "cn=x", ""))
+			entry.AppendChild(ber.Encode(ber.ClassUniversal, ber.TypeConstructed, ber.TagSequence, nil, ""))
+			send(searchRequest, entry)
+		}
+		send(searchRequest, newResultProtocolOp(ApplicationSearchResultDone, LDAPResultSuccess))
+		request, err := ber.ReadPacket(io.MultiReader(bytes.NewReader(firstByte), server))
+		if err != nil {
+			return
+		}
+		send(request, newResultProtocolOp(ApplicationExtendedResponse, LDAPResultSuccess))
+	}()
+
+	for name, result := range map[string]chan error{"search": searched, "extended": extended} {
+		select {
+		case err := <-result:
+			if err != nil {
+				t.Fatalf("%s: %s", name, err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("%s: deadlock between Write and the pending responses", name)
+		}
+	}
+	runWithTimeout(t, 3*time.Second, func() { _ = conn.Close() })
+}
+
+// TestCloseReleasesBlockedWrite tests that Close returns, and fails the pending
+// request, when the server has stopped reading and no timeout is set.
+func TestCloseReleasesBlockedWrite(t *testing.T) {
+	server, client := net.Pipe()
+	defer func() { _ = server.Close() }()
+	conn := NewConn(client, false)
+	conn.Start()
+
+	_, result := startBlockedWrite(t, conn, server)
+	runWithTimeout(t, 3*time.Second, func() { _ = conn.Close() })
+	runWithTimeout(t, 3*time.Second, func() {
+		if err := <-result; !IsErrorWithCode(err, ErrorNetwork) {
+			t.Errorf("expected a network error, got %v", err)
+		}
+	})
+}
+
+type failingWriteConn struct{ net.Conn }
+
+func (failingWriteConn) Write([]byte) (int, error) { return 0, errors.New("write failed") }
+
+// TestUnbindWriteErrorCloses tests that Unbind closes the connection when the
+// unbind request cannot be written.
+func TestUnbindWriteErrorCloses(t *testing.T) {
+	server, client := net.Pipe()
+	defer func() { _ = server.Close() }()
+	conn := NewConn(failingWriteConn{client}, false)
+	conn.Start()
+
+	runWithTimeout(t, 3*time.Second, func() {
+		if err := conn.Unbind(); !IsErrorWithCode(err, ErrorNetwork) {
+			t.Errorf("expected a network error, got %v", err)
+		}
+	})
+	if !conn.IsClosing() {
+		t.Error("connection was left open")
+	}
+}
+
 // See: https://github.com/go-ldap/ldap/issues/332
 func TestNilConnection(t *testing.T) {
 	var conn *Conn

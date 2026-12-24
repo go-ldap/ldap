@@ -113,6 +113,10 @@ type Conn struct {
 	outstandingRequests uint
 	messageMutex        sync.Mutex
 
+	// writeMutex serializes request writes. It is held while a write blocks, so
+	// it must never be taken while holding messageMutex, which Close needs.
+	writeMutex sync.Mutex
+
 	// errMutex guards err only. It is a leaf lock: processMessages and reader
 	// record errors while another goroutine may hold messageMutex, so err must
 	// not share messageMutex or those writers could deadlock.
@@ -319,12 +323,18 @@ func (l *Conn) setClosing() bool {
 	return atomic.CompareAndSwapUint32(&l.closing, 0, 1)
 }
 
-// Close closes the connection.
+// Close closes the connection. Requests that are still being written or are
+// waiting for a response fail.
 func (l *Conn) Close() (err error) {
 	l.messageMutex.Lock()
 	defer l.messageMutex.Unlock()
 
 	if l.setClosing() {
+		// Close the network connection first: it releases any request blocked
+		// in Write, which could otherwise keep processMessages from confirming.
+		l.Debug.Printf("Closing network connection")
+		err = l.conn.Close()
+
 		l.Debug.Printf("Sending quit message and waiting for confirmation")
 		l.chanMessage <- &messagePacket{Op: MessageQuit}
 
@@ -342,9 +352,6 @@ func (l *Conn) Close() (err error) {
 		}
 
 		close(l.chanMessage)
-
-		l.Debug.Printf("Closing network connection")
-		err = l.conn.Close()
 		l.wgClose.Done()
 	}
 	l.wgClose.Wait()
@@ -504,7 +511,55 @@ func (l *Conn) sendMessageWithFlags(packet *ber.Packet, flags sendMessageFlags) 
 		}
 		return nil, NewError(ErrorNetwork, errors.New("ldap: could not send message for unknown reason"))
 	}
+
+	// Write from the calling goroutine, after the request was handed to
+	// processMessages so that its response finds the context registered.
+	// processMessages must not write: while it blocks, nothing drains
+	// chanMessage, the reader stops reading, and a server that is itself blocked
+	// writing responses never gets to read the request.
+	if err := l.writePacket(packet); err != nil {
+		l.Debug.Printf("Error Sending Message: %s", err.Error())
+		l.finishMessage(message.Context)
+		return nil, NewError(ErrorNetwork, fmt.Errorf("unable to send request: %w", err))
+	}
+	l.startRequestTimeout(message.Context)
 	return message.Context, nil
+}
+
+func (l *Conn) writePacket(packet *ber.Packet) error {
+	buf := packet.Bytes()
+	l.writeMutex.Lock()
+	defer l.writeMutex.Unlock()
+	_, err := l.conn.Write(buf)
+	return err
+}
+
+// startRequestTimeout sends a MessageTimeout for the request once the timeout,
+// if one is defined, has passed.
+func (l *Conn) startRequestTimeout(msgCtx *messageContext) {
+	requestTimeout := l.getTimeout()
+	if requestTimeout <= 0 {
+		return
+	}
+	go func() {
+		timer := time.NewTimer(time.Duration(requestTimeout))
+		defer func() {
+			if err := recover(); err != nil {
+				l.setError(fmt.Errorf("ldap: recovered panic in RequestTimeout: %v", err))
+			}
+
+			timer.Stop()
+		}()
+
+		select {
+		case <-timer.C:
+			l.sendProcessMessage(&messagePacket{
+				Op:        MessageTimeout,
+				MessageID: msgCtx.id,
+			})
+		case <-msgCtx.done:
+		}
+	}()
 }
 
 func (l *Conn) finishMessage(msgCtx *messageContext) {
@@ -568,46 +623,9 @@ func (l *Conn) processMessages() {
 				l.Debug.Printf("Shutting down - quit message received")
 				return
 			case MessageRequest:
-				// Add to message list and write to network
+				// Add to message list, sendMessageWithFlags writes to network
 				l.Debug.Printf("Sending message %d", message.MessageID)
-
-				buf := message.Packet.Bytes()
-				_, err := l.conn.Write(buf)
-				if err != nil {
-					l.Debug.Printf("Error Sending Message: %s", err.Error())
-					message.Context.sendResponse(&PacketResponse{Error: fmt.Errorf("unable to send request: %s", err)}, time.Duration(l.getTimeout()))
-					close(message.Context.responses)
-					break
-				}
-
-				// Only add to messageContexts if we were able to
-				// successfully write the message.
 				l.messageContexts[message.MessageID] = message.Context
-
-				// Add timeout if defined
-				requestTimeout := l.getTimeout()
-				if requestTimeout > 0 {
-					go func() {
-						timer := time.NewTimer(time.Duration(requestTimeout))
-						defer func() {
-							if err := recover(); err != nil {
-								l.setError(fmt.Errorf("ldap: recovered panic in RequestTimeout: %v", err))
-							}
-
-							timer.Stop()
-						}()
-
-						select {
-						case <-timer.C:
-							timeoutMessage := &messagePacket{
-								Op:        MessageTimeout,
-								MessageID: message.MessageID,
-							}
-							l.sendProcessMessage(timeoutMessage)
-						case <-message.Context.done:
-						}
-					}()
-				}
 			case MessageResponse:
 				l.Debug.Printf("Receiving message %d", message.MessageID)
 				if msgCtx, ok := l.messageContexts[message.MessageID]; ok {
