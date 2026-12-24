@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net"
 	"runtime"
 	"testing"
 	"time"
@@ -73,6 +74,35 @@ func TestSearchAsyncCancelUnblocksProducer(t *testing.T) {
 		for r.Next() {
 		}
 	})
+}
+
+// TestSearchAsyncReportsClosedConnection pins the error the async producer
+// reports when the connection is already gone. It used to return without
+// sending anything, so Next reported no entries and Err reported no error.
+func TestSearchAsyncReportsClosedConnection(t *testing.T) {
+	server, client := net.Pipe()
+	defer func() { _ = server.Close() }()
+
+	conn := NewConn(client, false)
+	conn.Start()
+	if err := conn.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	searchRequest := NewSearchRequest(
+		"dc=example,dc=com",
+		ScopeWholeSubtree, DerefAlways, 0, 0, false,
+		"(objectClass=*)",
+		nil,
+		nil)
+
+	r := conn.SearchAsync(context.Background(), searchRequest, 1)
+	for r.Next() {
+		t.Fatal("expected no entries from a closed connection")
+	}
+	if !IsErrorWithCode(r.Err(), ErrorNetwork) {
+		t.Fatalf("expected a network error, got %v", r.Err())
+	}
 }
 
 // TestDecodeSearchResponseControls pins the controls handling of the search

@@ -92,6 +92,9 @@ func (r *searchResponse) start(ctx context.Context, searchRequest *SearchRequest
 		}()
 
 		if r.conn.IsClosing() {
+			r.send(ctx, &SearchSingleResult{
+				Error: NewError(ErrorNetwork, errors.New("ldap: connection closed")),
+			})
 			return
 		}
 
