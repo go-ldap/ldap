@@ -435,7 +435,7 @@ func (r *RelativeDN) hasAllAttributes(attrs []*AttributeTypeAndValue) bool {
 // Equal returns true if the AttributeTypeAndValue is equivalent to the specified AttributeTypeAndValue
 // Case of the attribute type is not significant
 func (a *AttributeTypeAndValue) Equal(other *AttributeTypeAndValue) bool {
-	return strings.EqualFold(a.Type, other.Type) && a.Value == other.Value
+	return equalFold(a.Type, other.Type) && a.Value == other.Value
 }
 
 // EqualFold returns true if the DNs are equal as defined by rfc4517 4.2.15 (distinguishedNameMatch).
@@ -504,15 +504,45 @@ func (r *RelativeDN) hasAllAttributesFold(attrs []*AttributeTypeAndValue) bool {
 // EqualFold returns true if the AttributeTypeAndValue is equivalent to the specified AttributeTypeAndValue
 // Case of the attribute type and value is not significant
 func (a *AttributeTypeAndValue) EqualFold(other *AttributeTypeAndValue) bool {
-	return strings.EqualFold(a.Type, other.Type) && strings.EqualFold(a.Value, other.Value)
+	return equalFold(a.Type, other.Type) && equalFold(a.Value, other.Value)
+}
+
+// equalFold is strings.EqualFold, except that an octet which is not part of a
+// valid UTF-8 sequence only equals the same octet. A DN can contain such octets
+// as \XX pairs, and strings.EqualFold reads each of them as U+FFFD, so that
+// "cn=\ff" would equal "cn=\fe".
+func equalFold(s, t string) bool {
+	if !strings.EqualFold(s, t) {
+		return false
+	}
+	if utf8.ValidString(s) && utf8.ValidString(t) {
+		return true
+	}
+	// The runes match one by one. Those read as U+FFFD must be the same octets.
+	for s != "" {
+		sr, sn := utf8.DecodeRuneInString(s)
+		_, tn := utf8.DecodeRuneInString(t)
+		if sr == utf8.RuneError && s[:sn] != t[:tn] {
+			return false
+		}
+		s, t = s[sn:], t[tn:]
+	}
+	return true
 }
 
 // foldString returns a folded string such that foldString(x) == foldString(y)
-// is identical to bytes.EqualFold(x, y).
+// is identical to equalFold(x, y).
 // based on https://go.dev/src/encoding/json/fold.go
 func foldString(s string) string {
 	builder := strings.Builder{}
-	for _, char := range s {
+	for i, char := range s {
+		// Keep an octet that is not part of a valid UTF-8 sequence.
+		if char == utf8.RuneError {
+			if _, size := utf8.DecodeRuneInString(s[i:]); size == 1 {
+				builder.WriteByte(s[i])
+				continue
+			}
+		}
 		// Handle single-byte ASCII.
 		if char < utf8.RuneSelf {
 			if 'A' <= char && char <= 'Z' {
