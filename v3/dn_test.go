@@ -319,6 +319,10 @@ func TestDNEqual(t *testing.T) {
 		{"o=a,o=B", "o=A,O=B", false},
 		{"o=a+o=B", "o=A+O=B", false},
 
+		// An octet in the type that is not valid UTF-8 only matches itself
+		{`\ff=a`, `\FF=a`, true},
+		{`\ff=a`, `\fe=a`, false},
+
 		// Multi-valued RDN order mismatch is ignored
 		{"o=A+o=B", "O=B+o=A", true},
 		// Number of RDN attributes is significant
@@ -406,6 +410,14 @@ func TestDNEqualFold(t *testing.T) {
 		// Repeated attribute value multiplicity is significant
 		{"o=A+o=a+o=B", "o=a+o=A+o=b", true},  // two folded a's and one b on both sides
 		{"o=A+o=a+o=b", "o=a+o=b+o=B", false}, // {a:2,b:1} vs {a:1,b:2}
+
+		// An octet that is not part of a valid UTF-8 sequence only matches itself
+		{`o=\ff`, `o=\FF`, true},
+		{`o=A\ff\c3\89`, `O=a\ff\c3\a9`, true},
+		{`o=\ff`, `o=\fe`, false},
+		{`o=\ff`, `o=\ef\bf\bd`, false},
+		{`o=\ef`, `o=\ef\bf\bd`, false},
+		{`o=\ff\ff`, `o=\ff`, false},
 	}
 
 	for i, tc := range testcases {
@@ -426,6 +438,18 @@ func TestDNEqualFold(t *testing.T) {
 		if expected, actual := tc.Equal, b.EqualFold(a); expected != actual {
 			t.Errorf("%d: when comparing '%s' and '%s' expected %v, got %v", i, tc.A, tc.B, expected, actual)
 			continue
+		}
+	}
+}
+
+func TestFoldStringInvalidUTF8(t *testing.T) {
+	for in, want := range map[string]string{
+		"A\xffB":   "a\xffb",
+		"\xef":     "\xef",
+		"A\uFFFDB": "a\uFFFDb",
+	} {
+		if got := foldString(in); got != want {
+			t.Errorf("foldString(%q) = %q, want %q", in, got, want)
 		}
 	}
 }
