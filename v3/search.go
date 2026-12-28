@@ -696,6 +696,12 @@ func decodeSearchResultReference(protocolOp *ber.Packet) ([]string, error) {
 // still deliver a few results received before the cancellation took effect.
 // Cancellation is not reported as an error: Err returns nil, same as a
 // successfully completed search.
+//
+// The results are queued as they arrive, up to a fixed number per request, so
+// a caller that reads them slowly does not block the other requests of the
+// connection. When the queue is full, the connection waits until the caller
+// reads: a caller that stops calling Next before the search ends must cancel
+// ctx, otherwise the whole connection stays blocked.
 func (l *Conn) SearchAsync(
 	ctx context.Context, searchRequest *SearchRequest, bufferSize int) Response {
 	r := newSearchResponse(l, bufferSize)
