@@ -84,19 +84,36 @@ type messageContext struct {
 	closed bool
 	wake   chan struct{} // 1 slot: signals the forwarder
 	space  chan struct{} // 1 slot: signals sendResponse that the queue has room
+
+	// timedOut is closed by the request timer before it sends MessageTimeout,
+	// and connClosing by Close before it takes messageMutex: in both cases
+	// sendResponse stops waiting for room, so that processMessages reaches the
+	// message that ends the request or the connection.
+	timedOut    chan struct{}
+	timeoutOnce sync.Once
+	connClosing <-chan struct{}
 }
 
 // newMessageContext returns a messageContext and starts its forwarder.
-func newMessageContext(id int64) *messageContext {
+// connClosing is the channel that Close closes on the connection.
+func newMessageContext(id int64, connClosing <-chan struct{}) *messageContext {
 	msgCtx := &messageContext{
-		id:        id,
-		done:      make(chan struct{}),
-		responses: make(chan *PacketResponse),
-		wake:      make(chan struct{}, 1),
-		space:     make(chan struct{}, 1),
+		id:          id,
+		done:        make(chan struct{}),
+		responses:   make(chan *PacketResponse),
+		wake:        make(chan struct{}, 1),
+		space:       make(chan struct{}, 1),
+		timedOut:    make(chan struct{}),
+		connClosing: connClosing,
 	}
 	go msgCtx.forward()
 	return msgCtx
+}
+
+// expire marks the request as timed out. It is called by the request timer
+// before it sends MessageTimeout to processMessages.
+func (msgCtx *messageContext) expire() {
+	msgCtx.timeoutOnce.Do(func() { close(msgCtx.timedOut) })
 }
 
 func notify(signal chan struct{}) {
@@ -107,14 +124,20 @@ func notify(signal chan struct{}) {
 }
 
 // sendResponse queues a response for the request handler. When the queue is
-// full it waits until the handler reads a response or finishes; it never
-// drops a response that the handler can still read. It should only be called
-// within the processMessages() loop.
+// full it waits until the handler reads a response or finishes, so it never
+// drops a response that the handler can still read. It stops waiting, and
+// drops the response, once the request timed out or the connection is
+// closing: the request then ends with the timeout or the close error. It
+// should only be called within the processMessages() loop.
 func (msgCtx *messageContext) sendResponse(packet *PacketResponse) {
 	for {
 		select {
 		case <-msgCtx.done:
 			return // the request handler will not read it
+		case <-msgCtx.timedOut:
+			return // the request ends with the timeout error
+		case <-msgCtx.connClosing:
+			return // the request ends with the close error
 		default:
 		}
 		msgCtx.mu.Lock()
@@ -132,6 +155,10 @@ func (msgCtx *messageContext) sendResponse(packet *PacketResponse) {
 		select {
 		case <-msgCtx.space:
 		case <-msgCtx.done:
+			return
+		case <-msgCtx.timedOut:
+			return
+		case <-msgCtx.connClosing:
 			return
 		}
 	}
@@ -229,6 +256,8 @@ type Conn struct {
 	isStartingTLS       bool
 	Debug               debugging
 	chanConfirm         chan struct{}
+	chanClosing         chan struct{}
+	closingOnce         sync.Once
 	messageContexts     map[int64]*messageContext
 	chanMessage         chan *messagePacket
 	chanMessageID       chan int64
@@ -412,6 +441,7 @@ func NewConn(conn net.Conn, isTLS bool) *Conn {
 	l := &Conn{
 		conn:            conn,
 		chanConfirm:     make(chan struct{}),
+		chanClosing:     make(chan struct{}),
 		chanMessageID:   make(chan int64),
 		chanMessage:     make(chan *messagePacket, 10),
 		messageContexts: map[int64]*messageContext{},
@@ -438,12 +468,26 @@ func (l *Conn) IsClosing() bool {
 }
 
 // setClosing sets the closing value to true
+// signalClosing closes chanClosing, once.
+func (l *Conn) signalClosing() {
+	l.closingOnce.Do(func() {
+		if l.chanClosing != nil {
+			close(l.chanClosing)
+		}
+	})
+}
+
 func (l *Conn) setClosing() bool {
 	return atomic.CompareAndSwapUint32(&l.closing, 0, 1)
 }
 
 // Close closes the connection.
 func (l *Conn) Close() (err error) {
+	// Release processMessages if it waits for room in the queue of a stalled
+	// request. This must happen before messageMutex: reader can hold it while
+	// it waits for processMessages.
+	l.signalClosing()
+
 	l.messageMutex.Lock()
 	defer l.messageMutex.Unlock()
 
@@ -614,7 +658,7 @@ func (l *Conn) sendMessageWithFlags(packet *ber.Packet, flags sendMessageFlags) 
 		Op:        MessageRequest,
 		MessageID: messageID,
 		Packet:    packet,
-		Context:   newMessageContext(messageID),
+		Context:   newMessageContext(messageID, l.chanClosing),
 	}
 	if !l.sendProcessMessage(message) {
 		// processMessages never saw this context: stop its forwarder
@@ -719,6 +763,7 @@ func (l *Conn) processMessages() {
 
 						select {
 						case <-timer.C:
+							message.Context.expire()
 							timeoutMessage := &messagePacket{
 								Op:        MessageTimeout,
 								MessageID: message.MessageID,

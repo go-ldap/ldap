@@ -284,7 +284,7 @@ func fillQueue(t *testing.T, msgCtx *messageContext) int {
 }
 
 func TestMessageContextQueueIsBounded(t *testing.T) {
-	msgCtx := newMessageContext(1)
+	msgCtx := newMessageContext(1, nil)
 	defer close(msgCtx.done)
 	sent := fillQueue(t, msgCtx)
 	queued := make(chan struct{})
@@ -312,7 +312,7 @@ func TestMessageContextQueueIsBounded(t *testing.T) {
 }
 
 func TestMessageContextSendResponseReturnsWhenHandlerFinishes(t *testing.T) {
-	msgCtx := newMessageContext(1)
+	msgCtx := newMessageContext(1, nil)
 	sent := fillQueue(t, msgCtx)
 	queued := make(chan struct{})
 	go func() {
@@ -329,7 +329,7 @@ func TestMessageContextSendResponseReturnsWhenHandlerFinishes(t *testing.T) {
 }
 
 func TestMessageContextSendLastResponseIgnoresTheLimit(t *testing.T) {
-	msgCtx := newMessageContext(1)
+	msgCtx := newMessageContext(1, nil)
 	defer close(msgCtx.done)
 	sent := fillQueue(t, msgCtx)
 	last := make(chan struct{})
@@ -396,5 +396,88 @@ func TestSearchAsyncSlowConsumerGetsTheTimeoutError(t *testing.T) {
 	}
 	if err := r.Err(); err == nil {
 		t.Fatalf("the search ended without error after %d of %d entries", received, count)
+	}
+}
+
+// startStalledSearch starts a SearchAsync whose results are never read, with
+// enough entries to fill its queue, and waits until processMessages is stuck
+// on it.
+func startStalledSearch(t *testing.T, conn *Conn, ptc *packetTranslatorConn) (Response, context.CancelFunc) {
+	t.Helper()
+	slowConsumerServer(ptc, 3*maxQueuedResponses, func(msgID int64, i int) *ber.Packet {
+		return newSearchResultEntryPacket(msgID, fmt.Sprintf("cn=%d,dc=example,dc=com", i))
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	r := conn.SearchAsync(ctx, testSearchRequest(), 1)
+	time.Sleep(300 * time.Millisecond)
+	return r, cancel
+}
+
+func TestCloseReturnsWhileAQueueIsFull(t *testing.T) {
+	conn, ptc := startDeliveryConn(t)
+	startStalledSearch(t, conn, ptc)
+	closed := make(chan error, 1)
+	go func() { closed <- conn.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Logf("Close: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close is blocked by the full queue of a stalled request")
+	}
+}
+
+func TestOtherRequestCompletesWhenTheStalledRequestTimesOut(t *testing.T) {
+	conn, ptc := startDeliveryConn(t)
+	conn.SetTimeout(time.Second)
+	r, _ := startStalledSearch(t, conn, ptc)
+	done := make(chan error, 1)
+	go func() {
+		_, err := conn.Extended(NewExtendedRequest(testDeliveryOID, nil))
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("second request: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the second request is still blocked after the stalled request timed out")
+	}
+	received := 0
+	for searchNextWithTimeout(t, r) {
+		if want := fmt.Sprintf("cn=%d,dc=example,dc=com", received); r.Entry().DN != want {
+			t.Fatalf("entry %d: %s, want %s", received, r.Entry().DN, want)
+		}
+		received++
+	}
+	if err := r.Err(); err == nil {
+		t.Fatalf("the stalled search ended without the timeout error after %d entries", received)
+	}
+}
+
+func TestOtherRequestWaitsForAFullQueueUntilTheCallerCancels(t *testing.T) {
+	conn, ptc := startDeliveryConn(t)
+	_, cancel := startStalledSearch(t, conn, ptc)
+	done := make(chan error, 1)
+	go func() {
+		_, err := conn.Extended(NewExtendedRequest(testDeliveryOID, nil))
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("the second request completed while the queue of the stalled request was full: %v", err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("second request: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the second request is still blocked after the stalled request was cancelled")
 	}
 }

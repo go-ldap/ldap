@@ -109,7 +109,7 @@ func TestInvalidStateCloseDeadlock(t *testing.T) {
 // message handler is blocked or inactive.
 func TestInvalidStateSendResponseDeadlock(t *testing.T) {
 	// Attempt to send a response packet when the message handler is blocked or inactive
-	msgCtx := newMessageContext(0)
+	msgCtx := newMessageContext(0, nil)
 	defer close(msgCtx.done)
 	msgCtx.sendResponse(&PacketResponse{})
 }
