@@ -3,6 +3,7 @@ package ldap
 import (
 	"context"
 	"fmt"
+	"net"
 	"runtime"
 	"testing"
 	"time"
@@ -479,5 +480,55 @@ func TestOtherRequestWaitsForAFullQueueUntilTheCallerCancels(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the second request is still blocked after the stalled request was cancelled")
+	}
+}
+
+// TestAnswerBeforeDisconnectIsDelivered binds against a server that answers
+// and disconnects right away: reader calls Close on the disconnection, and
+// the answer, which arrived before it, must still reach the caller.
+func TestAnswerBeforeDisconnectIsDelivered(t *testing.T) {
+	const binds = 2000
+	failures := 0
+	var lastErr error
+	for i := 0; i < binds; i++ {
+		client, server := net.Pipe()
+		go func() {
+			defer func() { _ = server.Close() }()
+			request, err := ber.ReadPacket(server)
+			if err != nil {
+				return
+			}
+			msgID, err := packetInt64At(request, 0)
+			if err != nil {
+				return
+			}
+			_, _ = server.Write(newDecodeEnvelope(msgID, newResultProtocolOp(ApplicationBindResponse, LDAPResultSuccess)).Bytes())
+		}()
+		conn := NewConn(client, false)
+		conn.Start()
+		if err := conn.Bind("cn=admin,dc=example,dc=com", "secret"); err != nil {
+			failures++
+			lastErr = err
+		}
+		_ = conn.Close()
+	}
+	if failures > 0 {
+		t.Fatalf("%d of %d binds lost the answer sent before the disconnection: %v", failures, binds, lastErr)
+	}
+}
+
+func TestCloseWithAFullQueueDoesNotSkipEntries(t *testing.T) {
+	conn, ptc := startDeliveryConn(t)
+	r, _ := startStalledSearch(t, conn, ptc)
+	_ = conn.Close()
+	received := 0
+	for searchNextWithTimeout(t, r) {
+		if want := fmt.Sprintf("cn=%d,dc=example,dc=com", received); r.Entry().DN != want {
+			t.Fatalf("entry %d: %s, want %s", received, r.Entry().DN, want)
+		}
+		received++
+	}
+	if received < 3*maxQueuedResponses && r.Err() == nil {
+		t.Fatalf("the search ended without error after %d of %d entries", received, 3*maxQueuedResponses)
 	}
 }

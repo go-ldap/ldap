@@ -92,6 +92,11 @@ type messageContext struct {
 	timedOut    chan struct{}
 	timeoutOnce sync.Once
 	connClosing <-chan struct{}
+	// truncated is set when a response was dropped because the connection
+	// is closing: the later responses of the request are dropped too, so
+	// that the request ends with the close error instead of missing a part.
+	// It is only used by processMessages.
+	truncated bool
 }
 
 // newMessageContext returns a messageContext and starts its forwarder.
@@ -125,10 +130,13 @@ func notify(signal chan struct{}) {
 
 // sendResponse queues a response for the request handler. When the queue is
 // full it waits until the handler reads a response or finishes, so it never
-// drops a response that the handler can still read. It stops waiting, and
-// drops the response, once the request timed out or the connection is
-// closing: the request then ends with the timeout or the close error. It
-// should only be called within the processMessages() loop.
+// drops a response that the handler can still read. Once the request timed
+// out it drops the responses: the request ends with the timeout error. When
+// the connection is closing it still queues the responses while there is
+// room, so an answer that arrived before the disconnection is delivered; it
+// stops waiting for room only then, and drops that response and the later
+// ones of the request, which ends with the close error. It should only be
+// called within the processMessages() loop.
 func (msgCtx *messageContext) sendResponse(packet *PacketResponse) {
 	for {
 		select {
@@ -136,9 +144,10 @@ func (msgCtx *messageContext) sendResponse(packet *PacketResponse) {
 			return // the request handler will not read it
 		case <-msgCtx.timedOut:
 			return // the request ends with the timeout error
-		case <-msgCtx.connClosing:
-			return // the request ends with the close error
 		default:
+		}
+		if msgCtx.truncated {
+			return // a response was dropped: the request ends with the close error
 		}
 		msgCtx.mu.Lock()
 		if msgCtx.closed {
@@ -159,6 +168,7 @@ func (msgCtx *messageContext) sendResponse(packet *PacketResponse) {
 		case <-msgCtx.timedOut:
 			return
 		case <-msgCtx.connClosing:
+			msgCtx.truncated = true
 			return
 		}
 	}
@@ -467,7 +477,6 @@ func (l *Conn) IsClosing() bool {
 	return atomic.LoadUint32(&l.closing) == 1
 }
 
-// setClosing sets the closing value to true
 // signalClosing closes chanClosing, once.
 func (l *Conn) signalClosing() {
 	l.closingOnce.Do(func() {
@@ -477,6 +486,7 @@ func (l *Conn) signalClosing() {
 	})
 }
 
+// setClosing sets the closing value to true
 func (l *Conn) setClosing() bool {
 	return atomic.CompareAndSwapUint32(&l.closing, 0, 1)
 }
