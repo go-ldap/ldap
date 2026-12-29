@@ -200,7 +200,7 @@ func TestSearchWithPagingReusedRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer l.Close()
+	defer func() { _ = l.Close() }()
 
 	paging := NewControlPaging(1)
 	searchRequest := NewSearchRequest(
