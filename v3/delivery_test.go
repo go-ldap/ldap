@@ -329,20 +329,20 @@ func TestMessageContextSendResponseReturnsWhenHandlerFinishes(t *testing.T) {
 	}
 }
 
-func TestMessageContextSendLastResponseIgnoresTheLimit(t *testing.T) {
+func TestMessageContextQueueResponseIgnoresTheLimit(t *testing.T) {
 	msgCtx := newMessageContext(1, nil)
 	defer close(msgCtx.done)
 	sent := fillQueue(t, msgCtx)
 	last := make(chan struct{})
 	go func() {
-		msgCtx.sendLastResponse(&PacketResponse{Error: fmt.Errorf("closed")})
+		msgCtx.queueResponse(&PacketResponse{Error: fmt.Errorf("closed")})
 		msgCtx.closeResponses()
 		close(last)
 	}()
 	select {
 	case <-last:
 	case <-time.After(5 * time.Second):
-		t.Fatal("sendLastResponse waited for room in the queue")
+		t.Fatal("queueResponse waited for room in the queue")
 	}
 	for i := 0; i < sent; i++ {
 		if got := receiveQueued(t, msgCtx).Packet.Value.(int64); got != int64(i) {
@@ -530,5 +530,59 @@ func TestCloseWithAFullQueueDoesNotSkipEntries(t *testing.T) {
 	}
 	if received < 3*maxQueuedResponses && r.Err() == nil {
 		t.Fatalf("the search ended without error after %d of %d entries", received, 3*maxQueuedResponses)
+	}
+}
+
+// The server sends the complete answer of a search, more than its queue holds,
+// and disconnects without answering the other request. The other request must
+// fail while nobody reads the search, and the search must still get every entry.
+func TestDisconnectWhileAQueueIsFull(t *testing.T) {
+	const count = maxQueuedResponses + 8 // few enough for reader to reach the disconnection
+	client, server := net.Pipe()
+	go func() {
+		defer func() { _ = server.Close() }()
+		var searchID int64
+		for i := 0; i < 2; i++ {
+			request, err := ber.ReadPacket(server)
+			if err != nil {
+				return
+			}
+			if request.Children[1].Tag == ApplicationSearchRequest {
+				searchID, _ = packetInt64At(request, 0)
+			}
+		}
+		for i := 0; i < count; i++ {
+			_, _ = server.Write(newSearchResultEntryPacket(searchID, fmt.Sprintf("cn=%d", i)).Bytes())
+		}
+		_, _ = server.Write(newSearchDonePacket(searchID).Bytes())
+	}()
+	conn := NewConn(client, false)
+	conn.Start()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() { cancel(); _ = conn.Close() })
+	r := conn.SearchAsync(ctx, testSearchRequest(), 1)
+	other := make(chan error, 1)
+	go func() {
+		_, err := conn.Extended(NewExtendedRequest(testDeliveryOID, nil))
+		other <- err
+	}()
+	select {
+	case err := <-other:
+		if err == nil {
+			t.Fatal("the unanswered request ended without error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the unanswered request is blocked by the full queue of the search")
+	}
+	for i := 0; i < count; i++ {
+		if !searchNextWithTimeout(t, r) {
+			t.Fatalf("the search ended after %d of %d entries: %v", i, count, r.Err())
+		}
+		if want := fmt.Sprintf("cn=%d", i); r.Entry().DN != want {
+			t.Fatalf("entry %d: %s, want %s", i, r.Entry().DN, want)
+		}
+	}
+	if searchNextWithTimeout(t, r) || r.Err() != nil {
+		t.Fatalf("after the last entry: %v", r.Err())
 	}
 }
