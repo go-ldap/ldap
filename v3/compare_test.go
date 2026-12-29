@@ -11,7 +11,9 @@ func TestCompareRejectsResultCodeSuccess(t *testing.T) {
 	// A CompareResponse carrying success instead of compareTrue or
 	// compareFalse leaves the comparison unanswered, so it must not be
 	// reported as a match failure the caller cannot tell apart from one the
-	// server asserted.
+	// server asserted. The local directory server always answers a compare
+	// with compareTrue or compareFalse, so this malformed reply can only be
+	// produced by a fake connection.
 	ptc := newPacketTranslatorConn()
 	defer func() { _ = ptc.Close() }()
 	conn := NewConn(ptc, false)
