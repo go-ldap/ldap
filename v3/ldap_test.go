@@ -192,6 +192,44 @@ func TestSearchWithPaging(t *testing.T) {
 	}
 }
 
+// RFC 2696 section 3: the client sends an empty cookie on the initial request of
+// a paged search. A SearchRequest that is passed to SearchWithPaging a second
+// time must therefore not carry the cookie of the previous search.
+func TestSearchWithPagingReusedRequest(t *testing.T) {
+	l, err := getTestConnection(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+
+	paging := NewControlPaging(1)
+	searchRequest := NewSearchRequest(
+		baseDN,
+		ScopeWholeSubtree, DerefAlways, 0, 0, false,
+		filter[3],
+		attributes,
+		[]Control{paging})
+
+	first, err := l.SearchWithPaging(searchRequest, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Entries) < 2 {
+		t.Fatalf("got %d entries, the search must take more than one page", len(first.Entries))
+	}
+	if len(paging.Cookie) != 0 {
+		t.Errorf("the paging control still holds the cookie %q", paging.Cookie)
+	}
+
+	second, err := l.SearchWithPaging(searchRequest, 1)
+	if err != nil {
+		t.Fatalf("second search with the same request: %s", err)
+	}
+	if len(second.Entries) != len(first.Entries) {
+		t.Errorf("got %d entries, then %d with the same request", len(first.Entries), len(second.Entries))
+	}
+}
+
 func searchGoroutine(t *testing.T, l *Conn, results chan *SearchResult, i int) {
 	searchRequest := NewSearchRequest(
 		baseDN,
