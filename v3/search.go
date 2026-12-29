@@ -556,6 +556,7 @@ func (l *Conn) SearchWithPaging(searchRequest *SearchRequest, pagingSize uint32)
 		l.Debug.Printf("Looking for Paging Control...")
 		pagingResult := FindControl(result.Controls, ControlTypePaging)
 		if pagingResult == nil {
+			pagingControl.SetCookie(nil)
 			pagingControl = nil
 			l.Debug.Printf("Could not find paging control.  Breaking...")
 			break
@@ -563,6 +564,7 @@ func (l *Conn) SearchWithPaging(searchRequest *SearchRequest, pagingSize uint32)
 
 		cookie := pagingResult.(*ControlPaging).Cookie
 		if len(cookie) == 0 {
+			pagingControl.SetCookie(nil)
 			pagingControl = nil
 			l.Debug.Printf("Could not find cookie.  Breaking...")
 			break
