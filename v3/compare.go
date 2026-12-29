@@ -58,6 +58,12 @@ func (l *Conn) Compare(dn, attribute, value string) (bool, error) {
 			return true, nil
 		case IsErrorWithCode(err, LDAPResultCompareFalse):
 			return false, nil
+		case err == nil:
+			// RFC 4511 section 4.10: a CompareResponse answers with
+			// compareTrue, compareFalse or an error. Any other result code,
+			// such as success, leaves the comparison unanswered and must not
+			// be reported as compareFalse.
+			return false, NewError(ErrorUnexpectedResponse, fmt.Errorf("incomplete CompareResponse: result code %d is neither a compare result nor an error", LDAPResultSuccess))
 		default:
 			return false, err
 		}
