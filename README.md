@@ -11,6 +11,7 @@ The library implements the following specifications:
 - https://datatracker.ietf.org/doc/html/draft-armijo-ldap-treedelete-02 for Tree Delete Control
 - https://datatracker.ietf.org/doc/html/rfc2891 for Server Side Sorting of Search Results
 - https://datatracker.ietf.org/doc/html/rfc4532 for WhoAmI requests
+- https://datatracker.ietf.org/doc/html/rfc2782 for SRV Record discovery
 
 ## Features:
 
