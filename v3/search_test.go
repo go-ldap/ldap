@@ -1,8 +1,11 @@
 package ldap
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"net"
 	"reflect"
 	"testing"
 	"time"
@@ -380,5 +383,64 @@ func TestUnpackAttributesMalformed(t *testing.T) {
 		t.Fatal("expected an error for a non-string attribute type")
 	} else if !errors.Is(err, ErrMalformedPacket) {
 		t.Fatalf("expected ErrMalformedPacket, got %v", err)
+	}
+}
+
+// TestReusedRequestSendsGivenCookie tests that a sync search that gets the same
+// SearchRequest again sends a single control, with the cookie of that call.
+func TestReusedRequestSendsGivenCookie(t *testing.T) {
+	dirSync := func(cookie []byte) Control { return NewRequestControlDirSync(DirSyncObjectSecurity, 1000, cookie) }
+	syncRequest := func(cookie []byte) Control {
+		return NewControlSyncRequest(SyncRequestModeRefreshOnly, cookie, false)
+	}
+	for name, tt := range map[string]struct {
+		control func(cookie []byte) Control
+		search  func(l *Conn, req *SearchRequest, cookie []byte) error
+	}{
+		"DirSync": {dirSync, func(l *Conn, req *SearchRequest, cookie []byte) error {
+			_, err := l.DirSync(req, DirSyncObjectSecurity, 1000, cookie)
+			return err
+		}},
+		"DirSyncAsync": {dirSync, func(l *Conn, req *SearchRequest, cookie []byte) error {
+			r := l.DirSyncAsync(context.Background(), req, 0, DirSyncObjectSecurity, 1000, cookie)
+			r.Next()
+			return r.Err()
+		}},
+		"Syncrepl": {syncRequest, func(l *Conn, req *SearchRequest, cookie []byte) error {
+			r := l.Syncrepl(context.Background(), req, 0, SyncRequestModeRefreshOnly, cookie, false)
+			r.Next()
+			return r.Err()
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, client := net.Pipe()
+			conn := NewConn(client, false)
+			conn.Start()
+			defer func() { _ = conn.Close() }()
+
+			sent := make(chan []byte, 1)
+			go func() {
+				for {
+					request, err := ber.ReadPacket(server)
+					if err != nil {
+						return
+					}
+					sent <- request.Children[2].Bytes()
+					msgID, _ := packetInt64At(request, 0)
+					_, _ = server.Write(newSearchDonePacket(msgID).Bytes())
+				}
+			}()
+
+			searchRequest := testSearchRequest()
+			for _, cookie := range []string{"", "first", "second", ""} {
+				if err := tt.search(conn, searchRequest, []byte(cookie)); err != nil {
+					t.Fatal(err)
+				}
+				want := encodeControls([]Control{tt.control([]byte(cookie))}).Bytes()
+				if got := <-sent; !bytes.Equal(got, want) {
+					t.Errorf("cookie %q: sent controls %q, want %q", cookie, got, want)
+				}
+			}
+		})
 	}
 }
