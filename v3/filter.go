@@ -131,6 +131,12 @@ func DecompileFilter(packet *ber.Packet) (_ string, err error) {
 		buf.WriteString(childStr)
 
 	case FilterSubstrings:
+		// RFC 4511 section 4.5.1.7.2 declares substrings as SEQUENCE SIZE
+		// (1..MAX). An empty sequence has no RFC 4515 string form, and
+		// emitting none rendered it as "(cn=)", a different filter.
+		if len(packet.Children[1].Children) == 0 {
+			return "", NewError(ErrorFilterDecompile, errors.New("ldap: substring filter without a substring"))
+		}
 		buf.WriteString(EscapeFilter(ber.DecodeString(packet.Children[0].Data.Bytes())))
 		buf.WriteByte('=')
 		for i, child := range packet.Children[1].Children {
@@ -442,6 +448,13 @@ func compileFilter(filter string, pos int, depth int) (*ber.Packet, int, error) 
 					return packet, newPos, encodeErr
 				}
 				seq.AppendChild(ber.NewString(ber.ClassContext, ber.TypePrimitive, tag, encodedString, FilterSubstringsMap[uint64(tag)]))
+			}
+			// Every part was empty, so the value is nothing but asterisks and
+			// there is no substring to encode. RFC 4511 section 4.5.1.7.2
+			// declares substrings as SEQUENCE SIZE (1..MAX), so the filter
+			// cannot be represented as a SubstringFilter.
+			if len(seq.Children) == 0 {
+				return packet, newPos, NewError(ErrorFilterCompile, fmt.Errorf("ldap: substring filter at position %d has no substrings", pos))
 			}
 			packet.AppendChild(seq)
 		default:
