@@ -529,7 +529,8 @@ func (l *Conn) Close() (err error) {
 	return err
 }
 
-// SetTimeout sets the time after a request is sent that a MessageTimeout triggers
+// SetTimeout sets the time after a request is sent that a MessageTimeout triggers.
+// It also limits the TLS handshake of StartTLS.
 func (l *Conn) SetTimeout(timeout time.Duration) {
 	atomic.StoreInt64(&l.requestTimeout, int64(timeout))
 }
@@ -606,7 +607,17 @@ func (l *Conn) StartTLS(config *tls.Config) error {
 	if err := GetLDAPError(packet); err == nil {
 		conn := tls.Client(l.conn, config)
 
-		if connErr := conn.Handshake(); connErr != nil {
+		// The request timeout ends with the response, so the handshake needs
+		// its own limit: a server that stops answering here would otherwise
+		// block StartTLS forever.
+		ctx := context.Background()
+		if timeout := l.getTimeout(); timeout > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, time.Duration(timeout))
+			defer cancel()
+		}
+
+		if connErr := conn.HandshakeContext(ctx); connErr != nil {
 			l.Close()
 			return NewError(ErrorNetwork, fmt.Errorf("TLS handshake failed (%v)", connErr))
 		}

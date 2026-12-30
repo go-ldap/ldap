@@ -2,12 +2,14 @@ package ldap
 
 import (
 	"bytes"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -270,6 +272,34 @@ func TestNilConnection(t *testing.T) {
 	if err != ErrNilConnection {
 		t.Fatalf("expected error to be ErrNilConnection, got %v", err)
 	}
+}
+
+// TestStartTLSHandshakeTimeout tests that SetTimeout also ends a StartTLS whose
+// server accepts the request and then does not answer the TLS handshake.
+func TestStartTLSHandshakeTimeout(t *testing.T) {
+	server, client := net.Pipe()
+	defer func() { _ = server.Close() }()
+	conn := NewConn(client, false)
+	conn.Start()
+	defer func() { _ = conn.Close() }()
+	conn.SetTimeout(500 * time.Millisecond)
+
+	go func() {
+		request, err := ber.ReadPacket(server)
+		if err != nil {
+			return
+		}
+		msgID, _ := packetInt64At(request, 0)
+		_, _ = server.Write(newDecodeEnvelope(msgID, newResultProtocolOp(ApplicationExtendedResponse, LDAPResultSuccess)).Bytes())
+		_, _ = io.Copy(io.Discard, server) // take the ClientHello, never answer it
+	}()
+
+	runWithTimeout(t, 5*time.Second, func() {
+		err := conn.StartTLS(&tls.Config{InsecureSkipVerify: true})
+		if err == nil || !strings.Contains(err.Error(), "TLS handshake failed") {
+			t.Errorf("expected a handshake error, got %v", err)
+		}
+	})
 }
 
 func runWithTimeout(t *testing.T, timeout time.Duration, f func()) {
