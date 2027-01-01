@@ -503,11 +503,12 @@ func ExampleConn_DirSync() {
 		for _, entry := range res.Entries {
 			entry.Print()
 		}
-		ctrl := FindControl(res.Controls, ControlTypeDirSync)
-		if ctrl == nil || ctrl.(*ControlDirSync).Flags == 0 {
-			doMore = false
+		ctrl, ok := FindControl(res.Controls, ControlTypeDirSync).(*ControlDirSync)
+		if !ok {
+			log.Fatal("the server did not return a DirSync control")
 		}
-		cookie = ctrl.(*ControlDirSync).Cookie
+		doMore = ctrl.Flags != 0
+		cookie = ctrl.Cookie
 	}
 	// We're done with the initial sync. Now pull every 15 seconds for the
 	// updated entries - note that you get just the changes, not a full entry.
@@ -518,6 +519,9 @@ func ExampleConn_DirSync() {
 		}
 		for _, entry := range res.Entries {
 			entry.Print()
+		}
+		if ctrl, ok := FindControl(res.Controls, ControlTypeDirSync).(*ControlDirSync); ok {
+			cookie = ctrl.Cookie
 		}
 		time.Sleep(15 * time.Second)
 	}

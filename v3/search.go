@@ -509,6 +509,22 @@ func NewSearchRequest(
 	}
 }
 
+// withControl returns a copy of the request in which control takes the place of
+// the control of the same type, if there is one. The request itself does not
+// change, so the cookie of one search cannot end up in another one.
+func (req *SearchRequest) withControl(control Control) *SearchRequest {
+	result := *req
+	result.Controls = append([]Control(nil), req.Controls...)
+	for i, c := range result.Controls {
+		if c.GetControlType() == control.GetControlType() {
+			result.Controls[i] = control
+			return &result
+		}
+	}
+	result.Controls = append(result.Controls, control)
+	return &result
+}
+
 // SearchWithPaging accepts a search request and desired page size in order to execute LDAP queries to fulfill the
 // search request. All paged LDAP query responses will be buffered and the final result will be returned atomically.
 // The following four cases are possible given the arguments:
@@ -721,9 +737,8 @@ func (l *Conn) Syncrepl(
 	mode ControlSyncRequestMode, cookie []byte, reloadHint bool,
 ) Response {
 	control := NewControlSyncRequest(mode, cookie, reloadHint)
-	searchRequest.Controls = append(searchRequest.Controls, control)
 	r := newSearchResponse(l, bufferSize)
-	r.start(ctx, searchRequest)
+	r.start(ctx, searchRequest.withControl(control))
 	return r
 }
 
@@ -778,21 +793,32 @@ func unpackAttributes(children []*ber.Packet) ([]*EntryAttribute, error) {
 }
 
 // DirSync does a Search with dirSync Control.
+//
+// To get the next changes, pass the cookie of the returned control; the same
+// searchRequest can be used again. An empty cookie starts from the beginning,
+// unless the caller has set a cookie in a ControlDirSync of searchRequest.
 func (l *Conn) DirSync(
 	searchRequest *SearchRequest, flags int64, maxAttrCount int64, cookie []byte,
 ) (*SearchResult, error) {
+	var c *ControlDirSync
 	control := FindControl(searchRequest.Controls, ControlTypeDirSync)
 	if control == nil {
-		c := NewRequestControlDirSync(flags, maxAttrCount, cookie)
+		// This control stays in searchRequest, so it must not hold the cookie.
+		c = NewRequestControlDirSync(flags, maxAttrCount, nil)
 		searchRequest.Controls = append(searchRequest.Controls, c)
 	} else {
-		c := control.(*ControlDirSync)
+		c = control.(*ControlDirSync)
 		if c.Flags != flags {
 			return nil, fmt.Errorf("flags given in search request (%d) conflicts with flags given in search call (%d)", c.Flags, flags)
 		}
 		if c.MaxAttrCount != maxAttrCount {
 			return nil, fmt.Errorf("MaxAttrCnt given in search request (%d) conflicts with maxAttrCount given in search call (%d)", c.MaxAttrCount, maxAttrCount)
 		}
+	}
+	if len(cookie) > 0 {
+		withCookie := *c
+		withCookie.SetCookie(cookie)
+		searchRequest = searchRequest.withControl(&withCookie)
 	}
 	searchResult, err := l.Search(searchRequest)
 	l.Debug.Printf("Looking for result...")
@@ -826,8 +852,10 @@ func (l *Conn) DirSyncAsync(
 	flags, maxAttrCount int64, cookie []byte,
 ) Response {
 	control := NewRequestControlDirSync(flags, maxAttrCount, cookie)
-	searchRequest.Controls = append(searchRequest.Controls, control)
+	if c, ok := FindControl(searchRequest.Controls, ControlTypeDirSync).(*ControlDirSync); ok && len(cookie) == 0 {
+		control.SetCookie(c.Cookie)
+	}
 	r := newSearchResponse(l, bufferSize)
-	r.start(ctx, searchRequest)
+	r.start(ctx, searchRequest.withControl(control))
 	return r
 }
