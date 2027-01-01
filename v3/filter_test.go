@@ -204,6 +204,8 @@ var testFilters = []compileTest{
 
 var testInvalidFilters = []string{
 	`(objectGUID=\zz)`,
+	`(sn=**)`,
+	`(sn=***)`,
 	`(objectGUID=\a)`,
 	`(&(a=b)x`,
 	`(!(a=b)x`,
@@ -364,6 +366,20 @@ func TestDecompileFilterEscapesAttribute(t *testing.T) {
 	}
 	if want := `(cn\2aevil:1\29\28x=\2a:=v)`; got != want {
 		t.Errorf("extensible match attribute/rule not escaped: got %q want %q", got, want)
+	}
+}
+
+func TestFilterSubstringsWithoutSubstring(t *testing.T) {
+	_, err := CompileFilter("(sn=**)")
+	if err == nil || !strings.Contains(err.Error(), "has no substrings") {
+		t.Fatalf("expected substring error, got %v", err)
+	}
+
+	sub := ber.Encode(ber.ClassContext, ber.TypeConstructed, FilterSubstrings, nil, FilterMap[FilterSubstrings])
+	sub.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, "sn", "Attribute"))
+	sub.AppendChild(ber.Encode(ber.ClassUniversal, ber.TypeConstructed, ber.TagSequence, nil, "Substrings"))
+	if _, err := DecompileFilter(sub); err == nil || !strings.Contains(err.Error(), "without a substring") {
+		t.Fatalf("expected substring error, got %v", err)
 	}
 }
 
